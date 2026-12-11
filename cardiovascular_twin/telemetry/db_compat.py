@@ -16,22 +16,29 @@ Design goals:
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import os
 import re
+import socket
 import sqlite3
 import threading
+import time
+import urllib.parse
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 try:
     import psycopg
-    from psycopg_pool import ConnectionPool
+    from psycopg.conninfo import conninfo_to_dict
+    from psycopg_pool import ConnectionPool, PoolTimeout
     HAS_PSYCOPG = True
     DB_INTEGRITY_ERRORS: Tuple[type[BaseException], ...] = (sqlite3.IntegrityError, psycopg.IntegrityError)
     DB_OPERATIONAL_ERRORS: Tuple[type[BaseException], ...] = (sqlite3.OperationalError, psycopg.OperationalError)
 except ImportError:  # pragma: no cover
     psycopg = None  # type: ignore
+    conninfo_to_dict = None  # type: ignore
     ConnectionPool = None  # type: ignore
+    PoolTimeout = None  # type: ignore
     HAS_PSYCOPG = False
     DB_INTEGRITY_ERRORS = (sqlite3.IntegrityError,)
     DB_OPERATIONAL_ERRORS = (sqlite3.OperationalError,)
@@ -710,6 +717,248 @@ class SchemaReadinessError(RuntimeError):
     """Sanitized fail-closed error raised when migrated cloud PostgreSQL schema is missing or outdated."""
 
 
+_URI_PW_RE = re.compile(r"((?:postgres(?:ql)?(?:\+psycopg)?://)[^:/@\s]+:)([^@/\s]+)(@)", re.IGNORECASE)
+_KV_PW_RE = re.compile(r"(\bpassword\s*=\s*)([^\s]+)", re.IGNORECASE)
+
+
+def _prefer_ipv4_enabled() -> bool:
+    raw = os.environ.get("CARDIOCORE_PG_PREFER_IPV4", "true").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def _pg_connect_timeout_seconds() -> int:
+    try:
+        val = int(os.environ.get("CARDIOCORE_PG_CONNECT_TIMEOUT", "10") or 10)
+    except ValueError:
+        val = 10
+    return max(2, min(val, 30))
+
+
+def _pg_pool_timeout_seconds() -> float:
+    try:
+        val = float(os.environ.get("CARDIOCORE_PG_POOL_TIMEOUT", "15") or 15)
+    except ValueError:
+        val = 15.0
+    return max(3.0, min(val, 60.0))
+
+
+def _pg_connect_retries() -> int:
+    try:
+        val = int(os.environ.get("CARDIOCORE_PG_CONNECT_RETRIES", "2") or 2)
+    except ValueError:
+        val = 2
+    return max(0, min(val, 4))
+
+
+def _is_ip_literal(host: str) -> bool:
+    clean = str(host or "").strip().strip("[]")
+    if not clean:
+        return False
+    try:
+        ipaddress.ip_address(clean)
+        return True
+    except ValueError:
+        return False
+
+
+def _parse_pg_url_components(database_url: str) -> Dict[str, Any]:
+    norm = normalize_postgres_url(database_url)
+    host = ""
+    port = 5432
+    sslmode = ""
+    has_hostaddr = False
+    password = ""
+    if norm.lower().startswith(("postgresql://", "postgres://")):
+        parsed = urllib.parse.urlsplit(norm)
+        host = (parsed.hostname or "").strip()
+        port = parsed.port or 5432
+        password = urllib.parse.unquote(parsed.password or "")
+        qs = urllib.parse.parse_qs(parsed.query)
+        sslmode = str(qs.get("sslmode", [""])[-1] or "").strip()
+        has_hostaddr = bool(qs.get("hostaddr"))
+    elif HAS_PSYCOPG and conninfo_to_dict is not None:
+        try:
+            info = conninfo_to_dict(norm)
+            host = str(info.get("host") or "").strip()
+            if info.get("port"):
+                port = int(str(info.get("port")))
+            password = str(info.get("password") or "")
+            sslmode = str(info.get("sslmode") or "").strip()
+            has_hostaddr = bool(info.get("hostaddr"))
+        except Exception:
+            pass
+    return {
+        "host": host,
+        "port": port,
+        "sslmode": sslmode,
+        "has_hostaddr": has_hostaddr,
+        "is_pooled": "-pooler" in host.lower(),
+        "is_ip_literal": _is_ip_literal(host),
+        "password": password,
+    }
+
+
+def redact_postgres_url(url: str) -> str:
+    """Return a credential-safe PostgreSQL connection summary for diagnostics."""
+    clean = str(url or "").strip()
+    if not clean:
+        return ""
+    out = _URI_PW_RE.sub(r"\1***\3", clean)
+    out = _KV_PW_RE.sub(r"\1***", out)
+    return out
+
+
+def sanitize_pg_error(exc: BaseException, database_url: Optional[str] = None) -> str:
+    """Format a PostgreSQL error without exposing credentials, tokens, or DSN secrets."""
+    msg = str(exc or "").strip()
+    if database_url:
+        comp = _parse_pg_url_components(database_url)
+        pw = str(comp.get("password") or "")
+        if pw:
+            msg = msg.replace(pw, "***")
+            msg = msg.replace(urllib.parse.quote(pw, safe=""), "***")
+    msg = _URI_PW_RE.sub(r"\1***\3", msg)
+    msg = _KV_PW_RE.sub(r"\1***", msg)
+    return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+
+
+def get_postgres_connection_diagnostics(database_url: str) -> Dict[str, Any]:
+    """Return non-secret PostgreSQL network and TLS diagnostics."""
+    comp = _parse_pg_url_components(database_url)
+    return {
+        "host": comp["host"],
+        "port": int(comp["port"]),
+        "endpoint_mode": "pooled" if comp["is_pooled"] else "direct",
+        "sslmode": comp["sslmode"] or "default",
+        "ipv4_resolution_enabled": _prefer_ipv4_enabled(),
+        "is_ip_literal": bool(comp["is_ip_literal"]),
+        "has_explicit_hostaddr": bool(comp["has_hostaddr"]),
+    }
+
+
+def _resolve_postgres_ipv4_candidates(host: str, port: int, limit: int = 3) -> List[str]:
+    clean_host = str(host or "").strip()
+    if not clean_host or "," in clean_host or clean_host.startswith("/") or _is_ip_literal(clean_host):
+        return []
+    try:
+        infos = socket.getaddrinfo(clean_host, int(port), family=socket.AF_INET, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        logger.warning(
+            "IPv4 DNS lookup failed for PostgreSQL host=%s port=%d (%s); falling back to default resolution",
+            clean_host,
+            int(port),
+            type(exc).__name__,
+        )
+        return []
+    candidates: List[str] = []
+    for info in infos:
+        sockaddr = info[4] if len(info) >= 5 else ()
+        if not sockaddr:
+            continue
+        ip = str(sockaddr[0]).strip()
+        if ip and ip not in candidates:
+            candidates.append(ip)
+            if len(candidates) >= limit:
+                break
+    return candidates
+
+
+if HAS_PSYCOPG:
+    class _DynamicIpv4PgConnection(psycopg.Connection):  # type: ignore[misc]
+        """
+        psycopg Connection subclass that resolves IPv4 `hostaddr` dynamically per connect.
+
+        Preserves original `host` inside conninfo so libpq performs TLS SNI and
+        `sslmode=verify-full` certificate hostname verification against the Neon
+        endpoint hostname, while routing the TCP socket over IPv4 for hosts
+        deployed on IPv4-only egress platforms such as Render Free.
+        """
+
+        @classmethod
+        def connect(cls, conninfo: str = "", **kwargs: Any) -> Any:
+            call_kwargs = dict(kwargs)
+            try:
+                merged = conninfo_to_dict(conninfo, **call_kwargs)
+            except Exception:
+                merged = dict(call_kwargs)
+
+            host = str(merged.get("host") or "").strip()
+            raw_port = merged.get("port")
+            try:
+                port = int(str(raw_port)) if raw_port else 5432
+            except ValueError:
+                port = 5432
+            explicit_hostaddr = str(merged.get("hostaddr") or "").strip()
+
+            if not merged.get("connect_timeout") and "connect_timeout" not in call_kwargs:
+                call_kwargs["connect_timeout"] = _pg_connect_timeout_seconds()
+
+            # Neon `-pooler` endpoints use transaction-mode PgBouncer; disable prepared statements cleanly.
+            if "-pooler" in host.lower() and "prepare_threshold" not in call_kwargs:
+                call_kwargs["prepare_threshold"] = None
+
+            if (
+                not explicit_hostaddr
+                and _prefer_ipv4_enabled()
+                and host
+                and "," not in host
+                and not host.startswith("/")
+                and not _is_ip_literal(host)
+            ):
+                candidates = _resolve_postgres_ipv4_candidates(host, port)
+                if candidates:
+                    last_exc: Optional[Exception] = None
+                    endpoint_mode = "pooled" if "-pooler" in host.lower() else "direct"
+                    for idx, ipv4 in enumerate(candidates, start=1):
+                        attempt_kwargs = dict(call_kwargs)
+                        attempt_kwargs["hostaddr"] = ipv4
+                        try:
+                            conn = super().connect(conninfo, **attempt_kwargs)
+                            logger.info(
+                                "PostgreSQL connected via dynamic IPv4 hostaddr (host=%s port=%d endpoint=%s attempt=%d/%d)",
+                                host,
+                                port,
+                                endpoint_mode,
+                                idx,
+                                len(candidates),
+                            )
+                            return conn
+                        except Exception as exc:
+                            last_exc = exc
+                            logger.warning(
+                                "PostgreSQL IPv4 attempt %d/%d failed for host=%s port=%d endpoint=%s: %s",
+                                idx,
+                                len(candidates),
+                                host,
+                                port,
+                                endpoint_mode,
+                                sanitize_pg_error(exc, conninfo),
+                            )
+                    if last_exc is not None:
+                        raise last_exc
+                else:
+                    logger.warning(
+                        "No IPv4 A records found for PostgreSQL host=%s port=%d; using default libpq resolution",
+                        host,
+                        port,
+                    )
+
+            return super().connect(conninfo, **call_kwargs)
+else:  # pragma: no cover
+    _DynamicIpv4PgConnection = None
+
+
+def _evict_pg_pool(norm_url: str) -> None:
+    stale_pool = None
+    with _PG_LOCK:
+        stale_pool = _PG_POOLS.pop(norm_url, None)
+    if stale_pool is not None:
+        try:
+            stale_pool.close(timeout=1.0)
+        except Exception:
+            pass
+
+
 def get_pg_pool(database_url: str) -> Any:
     if not HAS_PSYCOPG:
         raise RuntimeError("psycopg and psycopg_pool are required for PostgreSQL connections.")
@@ -718,10 +967,14 @@ def get_pg_pool(database_url: str) -> Any:
         pool = _PG_POOLS.get(norm)
         if pool is None:
             pool_max = max(2, int(os.environ.get("CARDIOCORE_PG_POOL_MAX", "5") or 5))
+            pool_timeout = _pg_pool_timeout_seconds()
             pool = ConnectionPool(
                 conninfo=norm,
+                connection_class=_DynamicIpv4PgConnection,
                 min_size=0,
                 max_size=pool_max,
+                timeout=pool_timeout,
+                reconnect_timeout=60.0,
                 check=ConnectionPool.check_connection,
                 open=True,
             )
@@ -828,8 +1081,50 @@ def open_postgres_connection(
     initialize_schema: Optional[bool] = None,
 ) -> CompatPgConnection:
     norm = normalize_postgres_url(database_url)
-    pool = get_pg_pool(norm)
-    raw_conn = pool.getconn()
+    pool_timeout = _pg_pool_timeout_seconds()
+    max_retries = _pg_connect_retries()
+    pool = None
+    raw_conn = None
+    last_exc: Optional[Exception] = None
+    for attempt in range(max_retries + 1):
+        pool = get_pg_pool(norm)
+        try:
+            raw_conn = pool.getconn(timeout=pool_timeout)
+            break
+        except Exception as exc:
+            last_exc = exc
+            diag = get_postgres_connection_diagnostics(norm)
+            sanitized = sanitize_pg_error(exc, norm)
+            is_transient = bool(
+                (PoolTimeout is not None and isinstance(exc, PoolTimeout))
+                or (HAS_PSYCOPG and isinstance(exc, psycopg.OperationalError))
+            )
+            if is_transient and attempt < max_retries:
+                logger.warning(
+                    "PostgreSQL connection acquisition attempt %d/%d failed (host=%s endpoint=%s ipv4=%s): %s; retrying",
+                    attempt + 1,
+                    max_retries + 1,
+                    diag["host"],
+                    diag["endpoint_mode"],
+                    diag["ipv4_resolution_enabled"],
+                    sanitized,
+                )
+                _evict_pg_pool(norm)
+                time.sleep(min(1.5, 0.5 * (attempt + 1)))
+                continue
+            logger.error(
+                "PostgreSQL connection acquisition failed after %d attempt(s) (host=%s endpoint=%s sslmode=%s ipv4=%s): %s",
+                attempt + 1,
+                diag["host"],
+                diag["endpoint_mode"],
+                diag["sslmode"],
+                diag["ipv4_resolution_enabled"],
+                sanitized,
+            )
+            raise
+    if raw_conn is None or pool is None:  # pragma: no cover
+        assert last_exc is not None
+        raise last_exc
     wrapper = CompatPgConnection(raw_conn, pool=pool)
     try:
         env = os.environ.get("CARDIOCORE_ENV", "development").strip().lower()

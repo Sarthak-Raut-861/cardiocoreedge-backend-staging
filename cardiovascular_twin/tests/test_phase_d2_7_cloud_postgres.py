@@ -32,7 +32,15 @@ if str(WEB_DIR) not in sys.path:
     sys.path.insert(0, str(WEB_DIR))
 
 import server  # noqa: E402
-from telemetry.db_compat import SchemaReadinessError, close_all_pg_pools, translate_sqlite_sql_to_postgres  # noqa: E402
+from telemetry import db_compat  # noqa: E402
+from telemetry.db_compat import (  # noqa: E402
+    SchemaReadinessError,
+    close_all_pg_pools,
+    get_postgres_connection_diagnostics,
+    redact_postgres_url,
+    sanitize_pg_error,
+    translate_sqlite_sql_to_postgres,
+)
 from telemetry.migrate_sqlite_to_pg import migrate_sqlite_to_postgres  # noqa: E402
 from telemetry.ops import AUTH_RATE_LIMITER, redact_sensitive_text, validate_runtime_environment  # noqa: E402
 
@@ -496,6 +504,8 @@ def test_cloud_staging_restricted_role_readonly_readiness_and_fail_closed(monkey
         assert ready["db_backend"] == "postgresql"
         assert ready["schema_ready"] is True
         assert ready["alembic_revision"] == "0001_phase_d2_7_initial"
+        assert ready["pg_connection"]["ipv4_resolution_enabled"] is True
+        assert ready["pg_connection"]["endpoint_mode"] in ("direct", "pooled")
         assert ready["hardware_safety_gates"]["hardware_electrical_safety_validated"] is False
         assert ready["hardware_safety_gates"]["ppg_firmware_enabled"] is False
         assert ready["hardware_safety_gates"]["spo2_calibration_validated"] is False
@@ -530,3 +540,123 @@ def test_cloud_staging_restricted_role_readonly_readiness_and_fail_closed(monkey
                 cur.execute(f'DROP DATABASE IF EXISTS "{test_db_name}" WITH (FORCE)')
 
     close_all_pg_pools()
+
+
+def test_dynamic_ipv4_hostaddr_preserves_hostname_and_handles_dns_rotation(monkeypatch):
+    """Verify dynamic per-connect IPv4 hostaddr lookup preserves SNI host, handles DNS rotation, and enables -pooler safety."""
+    import psycopg
+    from psycopg.conninfo import conninfo_to_dict
+
+    dns_sequences = [
+        [("2", "1", 6, "", ("198.51.100.11", 5432)), ("2", "1", 6, "", ("198.51.100.12", 5432))],
+        [("2", "1", 6, "", ("198.51.100.99", 5432))],
+    ]
+    dns_calls = []
+
+    def fake_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+        dns_calls.append((host, port, family))
+        idx = min(len(dns_calls) - 1, len(dns_sequences) - 1)
+        return dns_sequences[idx]
+
+    connect_calls = []
+    fail_first_ip = {"active": False}
+
+    def fake_base_connect(cls, conninfo="", **kwargs):
+        connect_calls.append((conninfo, dict(kwargs)))
+        if fail_first_ip["active"] and kwargs.get("hostaddr") == "198.51.100.11":
+            raise psycopg.OperationalError("simulated primary IPv4 timeout")
+        return {"connected_hostaddr": kwargs.get("hostaddr"), "kwargs": kwargs}
+
+    monkeypatch.setenv("CARDIOCORE_PG_PREFER_IPV4", "true")
+    monkeypatch.setattr(db_compat.socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(psycopg.Connection, "connect", classmethod(fake_base_connect))
+
+    direct_url = "postgresql://cardiocore_app:s3cr3t@ep-rough-king-be3b5u5o.c-9.us-east-2.aws.neon.tech:5432/cardiocoreedge?sslmode=verify-full"
+    res1 = db_compat._DynamicIpv4PgConnection.connect(direct_url)
+    assert res1["connected_hostaddr"] == "198.51.100.11"
+    merged1 = conninfo_to_dict(connect_calls[-1][0], **connect_calls[-1][1])
+    # Original hostname + sslmode=verify-full must remain intact for TLS SNI and SAN verification.
+    assert merged1["host"] == "ep-rough-king-be3b5u5o.c-9.us-east-2.aws.neon.tech"
+    assert merged1["sslmode"] == "verify-full"
+    assert merged1["hostaddr"] == "198.51.100.11"
+    assert "prepare_threshold" not in connect_calls[-1][1]
+
+    # Second connect must re-resolve DNS dynamically rather than caching 198.51.100.11.
+    res2 = db_compat._DynamicIpv4PgConnection.connect(direct_url)
+    assert res2["connected_hostaddr"] == "198.51.100.99"
+    assert len(dns_calls) == 2
+
+    # Fallback across multiple IPv4 A records when first candidate fails.
+    dns_calls.clear()
+    fail_first_ip["active"] = True
+    res_fallback = db_compat._DynamicIpv4PgConnection.connect(direct_url)
+    assert res_fallback["connected_hostaddr"] == "198.51.100.12"
+
+    # Neon -pooler endpoint must disable server-side prepared statements for PgBouncer transaction safety.
+    fail_first_ip["active"] = False
+    pooled_url = "postgresql://cardiocore_app:s3cr3t@ep-rough-king-be3b5u5o-pooler.c-9.us-east-2.aws.neon.tech:5432/cardiocoreedge?sslmode=verify-full"
+    db_compat._DynamicIpv4PgConnection.connect(pooled_url)
+    assert connect_calls[-1][1].get("prepare_threshold") is None
+
+    # IP literals & explicit opt-out bypass DNS lookup.
+    prior_dns_count = len(dns_calls)
+    db_compat._DynamicIpv4PgConnection.connect("postgresql://u:p@127.0.0.1:5432/db")
+    assert len(dns_calls) == prior_dns_count
+
+    monkeypatch.setenv("CARDIOCORE_PG_PREFER_IPV4", "false")
+    db_compat._DynamicIpv4PgConnection.connect(direct_url)
+    assert len(dns_calls) == prior_dns_count
+    assert "hostaddr" not in connect_calls[-1][1]
+
+
+def test_pg_error_redaction_and_pool_retry_diagnostics(monkeypatch):
+    """Ensure credentials are scrubbed from diagnostics and pool timeout triggers bounded retry + clean 503."""
+    from psycopg_pool import PoolTimeout
+
+    secret_pw = "V3ryS3cr3t#Pass"
+    dsn = f"postgresql://cardiocore_app:{urllib.parse.quote(secret_pw, safe='')}@ep-test.aws.neon.tech:5432/cardiocoreedge?sslmode=verify-full"
+    redacted = redact_postgres_url(dsn)
+    assert secret_pw not in redacted
+    assert urllib.parse.quote(secret_pw, safe="") not in redacted
+    assert "ep-test.aws.neon.tech" in redacted
+
+    raw_exc = RuntimeError(f"failed connecting to {dsn} password={secret_pw}")
+    sanitized = sanitize_pg_error(raw_exc, dsn)
+    assert secret_pw not in sanitized
+    assert urllib.parse.quote(secret_pw, safe="") not in sanitized
+    assert "***" in sanitized
+
+    diag = get_postgres_connection_diagnostics(dsn)
+    assert diag["host"] == "ep-test.aws.neon.tech"
+    assert diag["endpoint_mode"] == "direct"
+    assert diag["sslmode"] == "verify-full"
+    assert "password" not in json.dumps(diag).lower()
+
+    attempts = {"count": 0}
+
+    class FakeFailingPool:
+        def getconn(self, timeout=None):
+            attempts["count"] += 1
+            raise PoolTimeout("couldn't get a connection after 15.00 sec")
+
+        def close(self, timeout=None):
+            pass
+
+    monkeypatch.setenv("CARDIOCORE_PG_CONNECT_RETRIES", "1")
+    monkeypatch.setattr(db_compat, "get_pg_pool", lambda _u: FakeFailingPool())
+    monkeypatch.setattr(db_compat.time, "sleep", lambda _s: None)
+    with pytest.raises(PoolTimeout):
+        db_compat.open_postgres_connection(dsn)
+    assert attempts["count"] == 2
+
+    # /api/health/ready reports 503 safely without leaking secrets when Postgres is unreachable.
+    monkeypatch.setenv("DATABASE_URL", dsn)
+    monkeypatch.setenv("CARDIOCORE_ENV", "staging")
+    st, body = _req("GET", "/api/health/ready")
+    assert st == 503
+    assert body["ok"] is False
+    assert body["db_backend"] == "postgresql"
+    assert body["pg_connection"]["sslmode"] == "verify-full"
+    assert secret_pw not in json.dumps(body)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("CARDIOCORE_ENV", "development")

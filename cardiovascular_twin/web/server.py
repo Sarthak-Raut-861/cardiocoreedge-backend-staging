@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import math
 import os
 import re
@@ -56,8 +57,10 @@ from telemetry.db_compat import (  # noqa: E402
     DB_INTEGRITY_ERRORS,
     EXPECTED_POSTGRES_REVISION,
     SchemaReadinessError,
+    get_postgres_connection_diagnostics,
     is_postgres_url,
     open_postgres_connection,
+    sanitize_pg_error,
     verify_postgres_schema_ready,
 )
 from telemetry.ops import (  # noqa: E402
@@ -65,6 +68,8 @@ from telemetry.ops import (  # noqa: E402
     METRICS,
     validate_runtime_environment,
 )
+
+logger = logging.getLogger("cardiocore.server")
 
 DB_PATH = (
     Path(os.environ["CARDIOCORE_DB_PATH"].strip())
@@ -372,8 +377,24 @@ def init_db() -> None:
     env_errors = validate_runtime_environment()
     if env_errors:
         raise RuntimeError("Invalid deployment configuration: " + " | ".join(env_errors))
-    with db() as conn:
-        pass
+    pg_url = os.environ.get("DATABASE_URL", "")
+    if is_postgres_url(pg_url):
+        diag = get_postgres_connection_diagnostics(pg_url)
+        logger.info(
+            "Initializing PostgreSQL database connection (host=%s port=%d endpoint=%s sslmode=%s ipv4_prefer=%s)",
+            diag["host"],
+            diag["port"],
+            diag["endpoint_mode"],
+            diag["sslmode"],
+            diag["ipv4_resolution_enabled"],
+        )
+    try:
+        with db() as conn:
+            pass
+    except Exception as exc:
+        if is_postgres_url(pg_url):
+            logger.error("PostgreSQL startup connection check failed: %s", sanitize_pg_error(exc, pg_url))
+        raise
     prune_expired_tokens()
 
 
@@ -398,13 +419,22 @@ def health_live():
 @app.get("/api/health/ready")
 def health_ready():
     """Database connectivity, schema-readiness & hardware-gate probe (zero PII, zero DDL)."""
-    dialect = "postgresql" if is_postgres_url() else "sqlite"
+    pg_url = os.environ.get("DATABASE_URL", "")
+    dialect = "postgresql" if is_postgres_url(pg_url) else "sqlite"
     env = os.environ.get("CARDIOCORE_ENV", "development").strip().lower()
     enforce_migrated_schema = dialect == "postgresql" and (
         env in ("staging", "production")
         or os.environ.get("CARDIOCORE_AUTO_CREATE_SCHEMA", "1").strip().lower() not in ("1", "true", "yes")
     )
     schema_info: Dict[str, Any] = {"schema_ready": True}
+    pg_conn_meta: Optional[Dict[str, Any]] = None
+    if dialect == "postgresql":
+        diag = get_postgres_connection_diagnostics(pg_url)
+        pg_conn_meta = {
+            "endpoint_mode": diag["endpoint_mode"],
+            "sslmode": diag["sslmode"],
+            "ipv4_resolution_enabled": diag["ipv4_resolution_enabled"],
+        }
     try:
         with db() as conn:
             conn.execute("SELECT 1").fetchone()
@@ -412,11 +442,17 @@ def health_ready():
                 schema_info = verify_postgres_schema_ready(conn, expected_revision=EXPECTED_POSTGRES_REVISION)
     except Exception as exc:
         err_msg = str(exc) if isinstance(exc, SchemaReadinessError) else type(exc).__name__
-        return JSONResponse(
-            status_code=503,
-            content={"ok": False, "status": "not_ready", "db_backend": dialect, "schema_ready": False, "error": err_msg},
-        )
-    return {
+        payload: Dict[str, Any] = {
+            "ok": False,
+            "status": "not_ready",
+            "db_backend": dialect,
+            "schema_ready": False,
+            "error": err_msg,
+        }
+        if pg_conn_meta is not None:
+            payload["pg_connection"] = pg_conn_meta
+        return JSONResponse(status_code=503, content=payload)
+    payload = {
         "ok": True,
         "status": "ready",
         "db_backend": dialect,
@@ -428,6 +464,9 @@ def health_ready():
             "spo2_calibration_validated": False,
         },
     }
+    if pg_conn_meta is not None:
+        payload["pg_connection"] = pg_conn_meta
+    return payload
 
 
 @app.get("/api/metrics")
