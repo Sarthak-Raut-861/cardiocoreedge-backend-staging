@@ -30,11 +30,11 @@ jobs:
           pytest -q
 
   backend-postgres-integration:
-    name: PostgreSQL 16 Migration & Integration
+    name: PostgreSQL 18 Migration & Restricted Role Integration
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16-alpine
+        image: postgres:18-alpine
         env:
           POSTGRES_DB: cardiocore_ci
           POSTGRES_USER: cardiocore_ci
@@ -57,7 +57,7 @@ jobs:
         run: |
           cd cardiovascular_twin
           pip install -r requirements-cloud.txt pytest==9.1.1 httpx==0.29.0
-      - name: Run Alembic & PostgreSQL integration tests
+      - name: Run Alembic (owner), then test restricted runtime role & PostgreSQL 18 suite
         env:
           DATABASE_URL: postgresql://cardiocore_ci:ci_ephemeral_pg_password@127.0.0.1:5432/cardiocore_ci
           TEST_POSTGRES_URL: postgresql://cardiocore_ci:ci_ephemeral_pg_password@127.0.0.1:5432/cardiocore_ci
@@ -65,6 +65,8 @@ jobs:
           cd cardiovascular_twin
           alembic upgrade head
           pytest tests/test_phase_d2_7_cloud_postgres.py -q
+          python -c "import os, psycopg; conn=psycopg.connect(os.environ['DATABASE_URL']); cur=conn.cursor(); cur.execute(\"DO \$\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='cardiocore_app_ci_boot') THEN CREATE ROLE cardiocore_app_ci_boot WITH LOGIN PASSWORD 'ci_restricted_app_pw' NOSUPERUSER NOCREATEDB NOCREATEROLE; END IF; END \$\$\"); cur.execute('REVOKE CREATE ON SCHEMA public FROM PUBLIC'); cur.execute('GRANT USAGE ON SCHEMA public TO cardiocore_app_ci_boot'); cur.execute('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO cardiocore_app_ci_boot'); cur.execute('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO cardiocore_app_ci_boot'); conn.commit(); conn.close()"
+          CARDIOCORE_ENV=staging CARDIOCORE_ADMIN_PROVISION_KEY=ci-restricted-smoke-admin-key-32ch CARDIOCORE_CORS_ORIGINS=https://staging.example.com CARDIOCORE_DISABLE_PUBLIC_SIGNUP=true CARDIOCORE_STAGING_MAX_BATCHES=5000 DATABASE_URL="postgresql://cardiocore_app_ci_boot:ci_restricted_app_pw@127.0.0.1:5432/cardiocore_ci" python -c "import web.server as s; print('RESTRICTED_ROLE_BOOT_OK')"
 
   flutter-verify:
     name: Flutter Analyze & Tests

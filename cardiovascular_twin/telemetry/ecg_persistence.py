@@ -87,8 +87,10 @@ CREATE INDEX IF NOT EXISTS idx_derived_peaks_user_session
 """
 
 
-def ensure_phase_e_schema(conn: sqlite3.Connection) -> None:
-    """Create Phase E tables and indexes idempotently without modifying raw tables."""
+def ensure_phase_e_schema(conn: Any) -> None:
+    """Create Phase E tables and indexes idempotently on SQLite; PostgreSQL relies on Alembic migrations."""
+    if not isinstance(conn, sqlite3.Connection):
+        return
     conn.executescript(PHASE_E_SCHEMA_SQL)
 
 

@@ -90,8 +90,10 @@ CREATE INDEX IF NOT EXISTS idx_twin_anomalies_user_time
 """
 
 
-def ensure_phase_h_schema(conn: sqlite3.Connection) -> None:
-    """Idempotently create Phase H additive tables without touching legacy data."""
+def ensure_phase_h_schema(conn: Any) -> None:
+    """Idempotently create Phase H additive tables on SQLite; PostgreSQL relies on Alembic migrations."""
+    if not isinstance(conn, sqlite3.Connection):
+        return
     conn.executescript(PHASE_H_SCHEMA_SQL)
 
 

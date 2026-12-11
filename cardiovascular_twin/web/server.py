@@ -54,8 +54,11 @@ from src.data_simulator import PRESET_PROFILES, SimulatedWearableSource, UserPro
 from src.factors72 import ACTIVE_FACTOR_IDS, FACTORS, FACTOR_IDS, RETIRED_FACTOR_IDS  # noqa: E402
 from telemetry.db_compat import (  # noqa: E402
     DB_INTEGRITY_ERRORS,
+    EXPECTED_POSTGRES_REVISION,
+    SchemaReadinessError,
     is_postgres_url,
     open_postgres_connection,
+    verify_postgres_schema_ready,
 )
 from telemetry.ops import (  # noqa: E402
     AUTH_RATE_LIMITER,
@@ -343,8 +346,13 @@ def _run_migrations(conn: sqlite3.Connection) -> None:
 def db():
     """Open a connection to PostgreSQL (if DATABASE_URL is postgresql://...) or SQLite."""
     db_url = os.environ.get("DATABASE_URL", "").strip()
+    env = os.environ.get("CARDIOCORE_ENV", "development").strip().lower()
     if is_postgres_url(db_url):
         return open_postgres_connection(db_url)
+    if env in ("staging", "production"):
+        raise SchemaReadinessError(
+            "PostgreSQL DATABASE_URL is required in staging/production; SQLite fallback is disabled."
+        )
     conn = sqlite3.connect(DB_PATH, timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
@@ -389,20 +397,30 @@ def health_live():
 
 @app.get("/api/health/ready")
 def health_ready():
-    """Database connectivity & hardware-gate readiness probe (zero PII)."""
+    """Database connectivity, schema-readiness & hardware-gate probe (zero PII, zero DDL)."""
     dialect = "postgresql" if is_postgres_url() else "sqlite"
+    env = os.environ.get("CARDIOCORE_ENV", "development").strip().lower()
+    enforce_migrated_schema = dialect == "postgresql" and (
+        env in ("staging", "production")
+        or os.environ.get("CARDIOCORE_AUTO_CREATE_SCHEMA", "1").strip().lower() not in ("1", "true", "yes")
+    )
+    schema_info: Dict[str, Any] = {"schema_ready": True}
     try:
         with db() as conn:
             conn.execute("SELECT 1").fetchone()
+            if enforce_migrated_schema:
+                schema_info = verify_postgres_schema_ready(conn, expected_revision=EXPECTED_POSTGRES_REVISION)
     except Exception as exc:
+        err_msg = str(exc) if isinstance(exc, SchemaReadinessError) else type(exc).__name__
         return JSONResponse(
             status_code=503,
-            content={"ok": False, "status": "not_ready", "db_backend": dialect, "error": type(exc).__name__},
+            content={"ok": False, "status": "not_ready", "db_backend": dialect, "schema_ready": False, "error": err_msg},
         )
     return {
         "ok": True,
         "status": "ready",
         "db_backend": dialect,
+        **schema_info,
         "protocol_version": "1.1.0",
         "hardware_safety_gates": {
             "hardware_electrical_safety_validated": False,

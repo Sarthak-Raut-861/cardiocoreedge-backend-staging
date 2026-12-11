@@ -15,8 +15,10 @@ import asyncio
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import time
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -30,7 +32,7 @@ if str(WEB_DIR) not in sys.path:
     sys.path.insert(0, str(WEB_DIR))
 
 import server  # noqa: E402
-from telemetry.db_compat import close_all_pg_pools, translate_sqlite_sql_to_postgres  # noqa: E402
+from telemetry.db_compat import SchemaReadinessError, close_all_pg_pools, translate_sqlite_sql_to_postgres  # noqa: E402
 from telemetry.migrate_sqlite_to_pg import migrate_sqlite_to_postgres  # noqa: E402
 from telemetry.ops import AUTH_RATE_LIMITER, redact_sensitive_text, validate_runtime_environment  # noqa: E402
 
@@ -409,5 +411,122 @@ def test_staging_upload_quota_and_restricted_signup(tmp_path, monkeypatch):
     assert st_met == 200 and met["staging_quota"]["quota_reached"] is True
     assert met["staging_quota"]["auto_prune_enabled"] is False
     assert met["aggregate_counts"]["telemetry_batches_count"] == 1
+
+
+@pytest.mark.skipif(
+    not os.environ.get("TEST_POSTGRES_URL", "").strip(),
+    reason="Set TEST_POSTGRES_URL=postgresql://... to execute restricted-role PostgreSQL deployment test",
+)
+def test_cloud_staging_restricted_role_readonly_readiness_and_fail_closed(monkeypatch):
+    import psycopg
+    from psycopg import errors as pg_errors
+
+    owner_url = os.environ["TEST_POSTGRES_URL"].strip()
+    close_all_pg_pools()
+
+    # 1. Fail closed if SQLite fallback is attempted in cloud staging mode
+    monkeypatch.setenv("CARDIOCORE_ENV", "staging")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("CARDIOCORE_ADMIN_PROVISION_KEY", "stage3a-restricted-admin-key-32")
+    monkeypatch.setenv("CARDIOCORE_CORS_ORIGINS", "https://staging.example.com")
+    with pytest.raises(RuntimeError):
+        server.init_db()
+    with pytest.raises(SchemaReadinessError):
+        with server.db():
+            pass
+
+    # 2. Owner prepares clean isolated database on the same server to reproduce Neon + Render separation cleanly
+    parsed = urllib.parse.urlparse(owner_url)
+    host_netloc = f"{parsed.hostname}:{parsed.port}" if parsed.port else (parsed.hostname or "127.0.0.1")
+    admin_conn_url = urllib.parse.urlunparse(parsed._replace(path="/postgres"))
+    test_db_name = "cardiocore_stage3a_restricted_test"
+
+    with psycopg.connect(admin_conn_url, autocommit=True) as aconn:
+        with aconn.cursor() as cur:
+            cur.execute(f'DROP DATABASE IF EXISTS "{test_db_name}" WITH (FORCE)')
+            cur.execute(f'CREATE DATABASE "{test_db_name}"')
+
+    iso_owner_url = urllib.parse.urlunparse(parsed._replace(path=f"/{test_db_name}"))
+    app_role = "cardiocore_app_stage3a"
+    app_pw = "stage3a_app_pw_987654"
+    iso_app_url = urllib.parse.urlunparse(
+        parsed._replace(netloc=f"{app_role}:{app_pw}@{host_netloc}", path=f"/{test_db_name}")
+    )
+
+    try:
+        # Owner runs Alembic migration cleanly
+        env_mig = dict(os.environ)
+        env_mig["DATABASE_URL"] = iso_owner_url
+        env_mig["CARDIOCORE_ENV"] = "development"
+        alembic_exe = str(Path(sys.executable).parent / ("alembic.exe" if os.name == "nt" else "alembic"))
+        mig = subprocess.run([alembic_exe, "upgrade", "head"], cwd=str(ROOT), env=env_mig, capture_output=True, text=True)
+        assert mig.returncode == 0, f"Alembic failed: {mig.stderr}"
+
+        # Seed existing synthetic patient row & grant restricted DML-only role privileges
+        with psycopg.connect(iso_owner_url) as oconn:
+            with oconn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO users(email, name, pw_hash, salt, created_at, role) VALUES ('existing_pat@test.local', 'Existing Synth', 'h', 's', 1.0, 'patient')"
+                )
+                cur.execute(f"DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{app_role}') THEN CREATE ROLE {app_role} WITH LOGIN PASSWORD '{app_pw}' NOSUPERUSER NOCREATEDB NOCREATEROLE; ELSE ALTER ROLE {app_role} WITH PASSWORD '{app_pw}'; END IF; END $$;")
+                cur.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
+                cur.execute(f'GRANT CONNECT ON DATABASE "{test_db_name}" TO {app_role}')
+                cur.execute(f"GRANT USAGE ON SCHEMA public TO {app_role}")
+                cur.execute(f"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {app_role}")
+                cur.execute(f"GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {app_role}")
+            oconn.commit()
+
+        # Verify restricted application role CANNOT execute DDL
+        with psycopg.connect(iso_app_url) as rconn:
+            with rconn.cursor() as cur:
+                with pytest.raises(pg_errors.InsufficientPrivilege):
+                    cur.execute("CREATE TABLE public.should_fail_ddl (id INT)")
+                rconn.rollback()
+
+        # 3. Start backend as restricted application role in CARDIOCORE_ENV=staging -> succeeds without DDL!
+        close_all_pg_pools()
+        monkeypatch.setenv("DATABASE_URL", iso_app_url)
+        monkeypatch.setenv("CARDIOCORE_ENV", "staging")
+        monkeypatch.setenv("CARDIOCORE_DISABLE_PUBLIC_SIGNUP", "true")
+        monkeypatch.setenv("CARDIOCORE_STAGING_MAX_BATCHES", "100")
+        server.init_db()
+
+        st_ready, ready = _req("GET", "/api/health/ready")
+        assert st_ready == 200
+        assert ready["db_backend"] == "postgresql"
+        assert ready["schema_ready"] is True
+        assert ready["alembic_revision"] == "0001_phase_d2_7_initial"
+        assert ready["hardware_safety_gates"]["hardware_electrical_safety_validated"] is False
+        assert ready["hardware_safety_gates"]["ppg_firmware_enabled"] is False
+        assert ready["hardware_safety_gates"]["spo2_calibration_validated"] is False
+
+        # Existing data remained completely intact
+        with server.db() as conn:
+            row = conn.execute("SELECT email FROM users WHERE email = 'existing_pat@test.local'").fetchone()
+            assert row is not None and row["email"] == "existing_pat@test.local"
+
+        # 4. Outdated/missing Alembic revision fails closed with sanitized error & HTTP 503 readiness
+        with psycopg.connect(iso_owner_url) as oconn:
+            with oconn.cursor() as cur:
+                cur.execute("UPDATE alembic_version SET version_num = 'outdated_rev'")
+            oconn.commit()
+
+        close_all_pg_pools()
+        with pytest.raises(SchemaReadinessError) as exc_info:
+            server.init_db()
+        assert app_pw not in str(exc_info.value)
+        assert "alembic upgrade head" in str(exc_info.value)
+
+        st_bad, bad_ready = _req("GET", "/api/health/ready")
+        assert st_bad == 503
+        assert bad_ready["ok"] is False
+        assert bad_ready["schema_ready"] is False
+        assert app_pw not in json.dumps(bad_ready)
+    finally:
+        close_all_pg_pools()
+        monkeypatch.setenv("CARDIOCORE_ENV", "development")
+        with psycopg.connect(admin_conn_url, autocommit=True) as aconn:
+            with aconn.cursor() as cur:
+                cur.execute(f'DROP DATABASE IF EXISTS "{test_db_name}" WITH (FORCE)')
 
     close_all_pg_pools()

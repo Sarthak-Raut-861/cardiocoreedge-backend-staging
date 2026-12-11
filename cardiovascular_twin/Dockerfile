@@ -5,12 +5,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PORT=8001 \
-    CARDIOCORE_ENV=production
+    CARDIOCORE_ENV=production \
+    SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 
 WORKDIR /app
 
-# Create non-root runtime user
-RUN groupadd --system cardiocore && useradd --system --gid cardiocore --create-home cardiocore
+# Ensure trusted root CAs for PostgreSQL sslmode=verify-full and create non-root runtime user
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system cardiocore && useradd --system --gid cardiocore --create-home cardiocore
 
 COPY requirements-cloud.txt ./requirements-cloud.txt
 RUN pip install --upgrade pip==24.3.1 && pip install -r requirements-cloud.txt

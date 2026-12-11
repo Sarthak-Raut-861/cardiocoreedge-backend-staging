@@ -677,6 +677,37 @@ class CompatPgConnection:
 _PG_LOCK = threading.Lock()
 _PG_POOLS: Dict[str, Any] = {}
 _PG_INITIALIZED_URLS: set[str] = set()
+_PG_VERIFIED_URLS: set[str] = set()
+
+EXPECTED_POSTGRES_REVISION = "0001_phase_d2_7_initial"
+
+REQUIRED_POSTGRES_TABLES_AND_COLUMNS: Dict[str, Tuple[str, ...]] = {
+    "users": ("id", "email", "name", "pw_hash", "salt", "created_at", "role"),
+    "doctor_profiles": ("user_id", "full_name", "verification_status", "created_at"),
+    "doctor_patient_assignments": ("id", "patient_user_id", "doctor_user_id", "scope", "status"),
+    "access_audit_logs": ("id", "actor_user_id", "action", "outcome", "created_at"),
+    "tokens": ("token", "user_id", "expires_at"),
+    "profiles": ("user_id", "data", "updated_at"),
+    "wearable_devices": ("id", "user_id", "device_id", "last_seen_at"),
+    "recording_sessions": ("id", "user_id", "device_id", "session_id", "integrity_status"),
+    "telemetry_batches": ("id", "batch_id", "user_id", "session_id", "sequence_number", "integrity_status"),
+    "personal_baseline_state": ("user_id", "state_json", "updated_at"),
+    "continuous_twin_state": ("user_id", "state_json", "updated_at"),
+    "assimilated_telemetry_windows": ("id", "user_id", "window_start", "window_end"),
+    "assimilated_telemetry_batches": ("id", "user_id", "batch_id"),
+    "digital_twin_state_history": ("id", "user_id", "version", "state_json"),
+    "derived_ecg_measurements": ("id", "user_id", "session_id", "signal_quality", "eligibility_status"),
+    "derived_ecg_peaks": ("id", "user_id", "session_id", "peak_timestamps_json", "eligibility_status"),
+    "raw_ppg_batches": ("id", "batch_id", "user_id", "session_id"),
+    "derived_ppg_measurements": ("id", "user_id", "session_id", "measurement_type"),
+    "patient_lab_results": ("id", "user_id", "biomarker_key", "value", "measured_at"),
+    "patient_medications": ("id", "user_id", "medication_name", "is_active"),
+    "twin_anomalies": ("id", "user_id", "domain", "channel", "detected_at"),
+}
+
+
+class SchemaReadinessError(RuntimeError):
+    """Sanitized fail-closed error raised when migrated cloud PostgreSQL schema is missing or outdated."""
 
 
 def get_pg_pool(database_url: str) -> Any:
@@ -686,29 +717,153 @@ def get_pg_pool(database_url: str) -> Any:
     with _PG_LOCK:
         pool = _PG_POOLS.get(norm)
         if pool is None:
-            pool = ConnectionPool(conninfo=norm, min_size=1, max_size=10, open=True)
+            pool_max = max(2, int(os.environ.get("CARDIOCORE_PG_POOL_MAX", "5") or 5))
+            pool = ConnectionPool(
+                conninfo=norm,
+                min_size=0,
+                max_size=pool_max,
+                check=ConnectionPool.check_connection,
+                open=True,
+            )
             _PG_POOLS[norm] = pool
         return pool
 
 
 def ensure_postgres_schema(conn: CompatPgConnection) -> None:
-    """Idempotently create all 21 authoritative PostgreSQL tables and indexes."""
+    """Idempotently create all 21 authoritative PostgreSQL tables and indexes (dev/migration only)."""
     with conn._conn.cursor() as cur:
         cur.execute(POSTGRES_SCHEMA_SQL)
     conn.commit()
 
 
-def open_postgres_connection(database_url: str, *, initialize_schema: bool = True) -> CompatPgConnection:
+def verify_postgres_schema_ready(
+    conn: CompatPgConnection,
+    *,
+    expected_revision: str = EXPECTED_POSTGRES_REVISION,
+) -> Dict[str, Any]:
+    """Read-only schema readiness verification for migrated PostgreSQL deployments (zero DDL)."""
+    try:
+        with conn._conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT table_name
+                FROM information_schema.tables
+                WHERE table_schema = current_schema()
+                """
+            )
+            present_tables = {str(r[0]) for r in cur.fetchall()}
+
+            missing_tables = sorted(t for t in REQUIRED_POSTGRES_TABLES_AND_COLUMNS if t not in present_tables)
+            if missing_tables:
+                preview = ", ".join(missing_tables[:5])
+                suffix = f" (+{len(missing_tables) - 5} more)" if len(missing_tables) > 5 else ""
+                raise SchemaReadinessError(
+                    f"PostgreSQL schema incomplete: missing required tables ({preview}{suffix}). "
+                    "Run 'alembic upgrade head' with the migration role before starting the backend."
+                )
+
+            cur.execute(
+                """
+                SELECT table_name, column_name
+                FROM information_schema.columns
+                WHERE table_schema = current_schema()
+                """
+            )
+            cols_by_table: Dict[str, set[str]] = {}
+            for tbl_name, col_name in cur.fetchall():
+                cols_by_table.setdefault(str(tbl_name), set()).add(str(col_name))
+
+            missing_cols: List[str] = []
+            for tbl_name, req_cols in REQUIRED_POSTGRES_TABLES_AND_COLUMNS.items():
+                present_cols = cols_by_table.get(tbl_name, set())
+                for col in req_cols:
+                    if col not in present_cols:
+                        missing_cols.append(f"{tbl_name}.{col}")
+            if missing_cols:
+                preview = ", ".join(missing_cols[:5])
+                raise SchemaReadinessError(
+                    f"PostgreSQL schema incompatible: missing required columns ({preview}). "
+                    "Run 'alembic upgrade head' with the migration role."
+                )
+
+            if "alembic_version" not in present_tables:
+                raise SchemaReadinessError(
+                    "PostgreSQL Alembic migration metadata ('alembic_version') is missing. "
+                    "Run 'alembic upgrade head' with the migration role before starting the backend."
+                )
+
+            cur.execute("SELECT version_num FROM alembic_version")
+            revs = [str(r[0]) for r in cur.fetchall()]
+            if expected_revision not in revs:
+                found = ", ".join(revs) if revs else "none"
+                raise SchemaReadinessError(
+                    f"PostgreSQL Alembic revision mismatch (expected '{expected_revision}', found '{found}'). "
+                    "Run 'alembic upgrade head' before starting the backend."
+                )
+
+            # Confirm application SELECT access against users/telemetry_batches without mutating anything
+            cur.execute("SELECT 1 FROM users LIMIT 1")
+            cur.fetchone()
+            cur.execute("SELECT 1 FROM telemetry_batches LIMIT 1")
+            cur.fetchone()
+        conn._conn.rollback()
+    except SchemaReadinessError:
+        raise
+    except Exception as exc:
+        raise SchemaReadinessError(
+            f"PostgreSQL schema readiness check failed ({type(exc).__name__}). "
+            "Ensure migrations have been applied and runtime role holds SELECT/DML grants."
+        ) from None
+
+    return {
+        "schema_ready": True,
+        "tables_verified": len(REQUIRED_POSTGRES_TABLES_AND_COLUMNS),
+        "alembic_revision": expected_revision,
+    }
+
+
+def open_postgres_connection(
+    database_url: str,
+    *,
+    initialize_schema: Optional[bool] = None,
+) -> CompatPgConnection:
     norm = normalize_postgres_url(database_url)
     pool = get_pg_pool(norm)
     raw_conn = pool.getconn()
     wrapper = CompatPgConnection(raw_conn, pool=pool)
-    if initialize_schema and norm not in _PG_INITIALIZED_URLS:
-        with _PG_LOCK:
+    try:
+        env = os.environ.get("CARDIOCORE_ENV", "development").strip().lower()
+        is_cloud_env = env in ("staging", "production")
+
+        if is_cloud_env:
+            # Strict rule: cloud staging/production NEVER executes runtime DDL.
+            if norm not in _PG_VERIFIED_URLS:
+                with _PG_LOCK:
+                    if norm not in _PG_VERIFIED_URLS:
+                        verify_postgres_schema_ready(wrapper)
+                        _PG_VERIFIED_URLS.add(norm)
+            return wrapper
+
+        allow_dev_ddl = (
+            initialize_schema
+            if initialize_schema is not None
+            else (os.environ.get("CARDIOCORE_AUTO_CREATE_SCHEMA", "1").strip().lower() in ("1", "true", "yes"))
+        )
+        if allow_dev_ddl:
             if norm not in _PG_INITIALIZED_URLS:
-                ensure_postgres_schema(wrapper)
-                _PG_INITIALIZED_URLS.add(norm)
-    return wrapper
+                with _PG_LOCK:
+                    if norm not in _PG_INITIALIZED_URLS:
+                        ensure_postgres_schema(wrapper)
+                        _PG_INITIALIZED_URLS.add(norm)
+        elif norm not in _PG_VERIFIED_URLS:
+            with _PG_LOCK:
+                if norm not in _PG_VERIFIED_URLS:
+                    verify_postgres_schema_ready(wrapper)
+                    _PG_VERIFIED_URLS.add(norm)
+        return wrapper
+    except Exception:
+        wrapper.close()
+        raise
 
 
 def close_all_pg_pools() -> None:
@@ -720,3 +875,4 @@ def close_all_pg_pools() -> None:
                 pass
         _PG_POOLS.clear()
         _PG_INITIALIZED_URLS.clear()
+        _PG_VERIFIED_URLS.clear()
