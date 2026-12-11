@@ -1,0 +1,101 @@
+name: CardioCoreEdge Backend & Mobile CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  backend-sqlite-tests:
+    name: Backend Regression (SQLite)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11.9"
+          cache: pip
+      - name: Install backend dependencies
+        run: |
+          cd cardiovascular_twin
+          pip install -r requirements-cloud.txt pytest==9.1.1 httpx==0.29.0
+      - name: Run full pytest suite on SQLite
+        run: |
+          cd cardiovascular_twin
+          pytest -q
+
+  backend-postgres-integration:
+    name: PostgreSQL 16 Migration & Integration
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: cardiocore_ci
+          POSTGRES_USER: cardiocore_ci
+          POSTGRES_PASSWORD: ci_ephemeral_pg_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U cardiocore_ci -d cardiocore_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11.9"
+          cache: pip
+      - name: Install backend dependencies
+        run: |
+          cd cardiovascular_twin
+          pip install -r requirements-cloud.txt pytest==9.1.1 httpx==0.29.0
+      - name: Run Alembic & PostgreSQL integration tests
+        env:
+          TEST_POSTGRES_URL: postgresql://cardiocore_ci:ci_ephemeral_pg_password@127.0.0.1:5432/cardiocore_ci
+        run: |
+          cd cardiovascular_twin
+          alembic upgrade head
+          pytest tests/test_phase_d2_7_cloud_postgres.py -q
+
+  flutter-verify:
+    name: Flutter Analyze & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Analyze & run Flutter tests
+        run: |
+          cd mobile_flutter
+          flutter pub get
+          flutter analyze
+          flutter test
+
+  docker-build-check:
+    name: Backend Docker Image Verification
+    runs-on: ubuntu-latest
+    needs: [backend-sqlite-tests, backend-postgres-integration]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build container image cleanly without pushing
+        run: |
+          cd cardiovascular_twin
+          docker build -t cardiocore-backend:ci-check .
+
+  deploy-restricted-staging:
+    name: Restricted Staging Deploy (Manual Approval Required)
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: [backend-sqlite-tests, backend-postgres-integration, flutter-verify, docker-build-check]
+    environment:
+      name: restricted-staging
+    steps:
+      - name: Staging deployment gate placeholder
+        run: echo "Explicit environment approval verified; configure target deploy hook when staging is authorized."

@@ -1,0 +1,47 @@
+# CardioCoreEdge Local Development Stack (FastAPI + PostgreSQL 16)
+# NEVER commit real secrets; copy .env.postgres.example -> .env.postgres before running.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: cardiocore-postgres-dev
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-cardiocore_dev}
+      POSTGRES_USER: ${POSTGRES_USER:-cardiocore}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in shell or .env.postgres}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - cardiocore_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: cardiocore-backend-dev
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      CARDIOCORE_ENV: development
+      DATABASE_URL: postgresql://${POSTGRES_USER:-cardiocore}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-cardiocore_dev}
+      CARDIOCORE_CORS_ORIGINS: http://localhost:3000,http://127.0.0.1:3000
+      CARDIOCORE_ADMIN_PROVISION_KEY: ${CARDIOCORE_ADMIN_PROVISION_KEY:-dev-only-change-before-staging}
+      CARDIOCORE_LOG_LEVEL: INFO
+    ports:
+      - "127.0.0.1:8001:8001"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/api/health/ready', timeout=3)\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+volumes:
+  cardiocore_pgdata:

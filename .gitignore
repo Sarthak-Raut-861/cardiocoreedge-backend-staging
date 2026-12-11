@@ -1,0 +1,17 @@
+﻿# Deny runtime databases, backups, signing keys, and secrets in staging
+*.db
+*.sqlite
+*.sqlite3
+*.keystore
+*.jks
+*.p12
+*.pem
+*.key
+.env
+.env.*
+!.env.*.example
+web/backups/
+__pycache__/
+.pytest_cache/
+.venv/
+build/

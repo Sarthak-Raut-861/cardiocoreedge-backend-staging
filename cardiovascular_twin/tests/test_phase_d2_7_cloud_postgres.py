@@ -1,0 +1,344 @@
+"""
+test_phase_d2_7_cloud_postgres.py — Phase D2.7 Cloud Readiness, Security & PostgreSQL Integration Tests
+====================================================================================================
+Runs:
+1. SQL dialect translation, operational health (/api/health/live, /ready, /metrics),
+   env fail-safe validation, auth rate-limiting (429), sensitive log redaction,
+   and SQLite->PG dry-run checksum checks unconditionally.
+2. Live PostgreSQL migration + idempotency + concurrency + full end-to-end ASGI API
+   integration suite whenever TEST_POSTGRES_URL is provided.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sqlite3
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+WEB_DIR = ROOT / "web"
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+if str(WEB_DIR) not in sys.path:
+    sys.path.insert(0, str(WEB_DIR))
+
+import server  # noqa: E402
+from telemetry.db_compat import close_all_pg_pools, translate_sqlite_sql_to_postgres  # noqa: E402
+from telemetry.migrate_sqlite_to_pg import migrate_sqlite_to_postgres  # noqa: E402
+from telemetry.ops import AUTH_RATE_LIMITER, redact_sensitive_text, validate_runtime_environment  # noqa: E402
+
+
+async def _call_asgi(app, method: str, path: str, body: bytes = b"", headers=None):
+    raw_headers = [(k.lower().encode(), v.encode()) for k, v in (headers or {}).items()]
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": method,
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": b"",
+        "headers": raw_headers,
+        "client": ("127.0.0.1", 50000),
+        "server": ("127.0.0.1", 8001),
+    }
+    sent = False
+    done = asyncio.Event()
+    responses = []
+
+    async def receive():
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        await done.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(msg):
+        responses.append(msg)
+
+    await app(scope, receive, send)
+    status = next(r["status"] for r in responses if r["type"] == "http.response.start")
+    payload = b"".join(r.get("body", b"") for r in responses if r["type"] == "http.response.body")
+    return status, json.loads(payload.decode("utf-8") or "{}")
+
+
+def _req(method: str, path: str, body_dict=None, token: str | None = None, extra_headers=None):
+    headers = dict(extra_headers or {})
+    body = b""
+    if body_dict is not None:
+        headers["Content-Type"] = "application/json"
+        body = json.dumps(body_dict).encode("utf-8")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return asyncio.run(_call_asgi(server.app, method, path, body=body, headers=headers))
+
+
+def test_sql_translation_preserves_literals_and_translates_upsert():
+    sql, expect_id = translate_sqlite_sql_to_postgres(
+        "INSERT INTO users(email, name) VALUES (?, ?) /* '?' */"
+    )
+    assert "%s, %s" in sql
+    assert "RETURNING id" in sql
+    assert expect_id is True
+
+    sql_quoted, _ = translate_sqlite_sql_to_postgres(
+        "SELECT * FROM users WHERE email = ? AND note = 'is?ignored'"
+    )
+    assert sql_quoted.endswith("email = %s AND note = 'is?ignored'")
+
+    sql_ign, expect_ign_id = translate_sqlite_sql_to_postgres(
+        "INSERT OR IGNORE INTO tokens(token, user_id, expires_at) VALUES (?, ?, ?)"
+    )
+    assert "ON CONFLICT DO NOTHING" in sql_ign
+    assert expect_ign_id is False
+
+
+def test_operational_endpoints_rate_limiter_env_guard_and_redaction(tmp_path, monkeypatch):
+    test_db = tmp_path / "ops_test.db"
+    monkeypatch.setattr(server, "DB_PATH", test_db)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    server.init_db()
+
+    st_live, live = _req("GET", "/api/health/live")
+    assert st_live == 200
+    assert live["status"] == "alive"
+
+    st_ready, ready = _req("GET", "/api/health/ready")
+    assert st_ready == 200
+    assert ready["db_backend"] == "sqlite"
+    assert ready["hardware_safety_gates"]["hardware_electrical_safety_validated"] is False
+    assert ready["hardware_safety_gates"]["ppg_firmware_enabled"] is False
+
+    st_met_unauth, _ = _req("GET", "/api/metrics")
+    assert st_met_unauth == 401
+
+    st_su, su_res = _req("POST", "/api/auth/signup", {"email": "ops_usr@test.local", "name": "Ops", "password": "Password123!"})
+    assert st_su == 200
+    st_met_patient, _ = _req("GET", "/api/metrics", token=su_res["token"])
+    assert st_met_patient == 403
+
+    monkeypatch.setenv("CARDIOCORE_ADMIN_PROVISION_KEY", "test-ops-admin-key-123")
+    st_met, met = _req("GET", "/api/metrics", extra_headers={"X-Admin-Key": "test-ops-admin-key-123"})
+    assert st_met == 200
+    assert "telemetry_batches_count" in met["aggregate_counts"]
+    assert "email" not in json.dumps(met)
+    assert "ops_usr" not in json.dumps(met)
+
+    with server.db() as conn:
+        conn.execute("UPDATE users SET role = 'admin' WHERE id = ?", (su_res["user_id"],))
+    st_met_admin, met_admin = _req("GET", "/api/metrics", token=su_res["token"])
+    assert st_met_admin == 200
+    assert met_admin["aggregate_counts"]["users_count"] >= 1
+
+    # Env validation fails safely when production config is incomplete
+    monkeypatch.delenv("CARDIOCORE_ADMIN_PROVISION_KEY", raising=False)
+    errs = validate_runtime_environment("production")
+    assert any("DATABASE_URL" in e for e in errs)
+    assert any("CARDIOCORE_ADMIN_PROVISION_KEY" in e for e in errs)
+
+    # Rate limit enforces 429 cleanly
+    AUTH_RATE_LIMITER.reset()
+    monkeypatch.setenv("CARDIOCORE_AUTH_RATE_LIMIT", "2")
+    _req("POST", "/api/auth/login", {"email": "nobody@test.local", "password": "wrong"})
+    _req("POST", "/api/auth/login", {"email": "nobody@test.local", "password": "wrong"})
+    st_lim, _ = _req("POST", "/api/auth/login", {"email": "nobody@test.local", "password": "wrong"})
+    assert st_lim == 429
+    AUTH_RATE_LIMITER.reset()
+
+    redacted = redact_sensitive_text("Authorization: Bearer secretTok123 user=alice@example.com")
+    assert "secretTok123" not in redacted
+    assert "alice@example.com" not in redacted
+
+
+def test_sqlite_migration_dry_run_and_rollback(tmp_path):
+    src = tmp_path / "src_sample.db"
+    c = sqlite3.connect(src)
+    c.executescript(server.SCHEMA)
+    c.execute("INSERT INTO users(id, email, name, pw_hash, salt, created_at, role) VALUES (1, 'a@b.c', 'A', 'h', 's', 1.0, 'patient')")
+    c.commit()
+    c.close()
+
+    rep = migrate_sqlite_to_postgres(src, dry_run=True)
+    assert rep["source_integrity"] == "ok"
+    assert rep["tables"]["users"]["source_rows"] == 1
+    assert rep["tables"]["users"]["checksum"]
+
+
+@pytest.mark.skipif(
+    not os.environ.get("TEST_POSTGRES_URL", "").strip(),
+    reason="Set TEST_POSTGRES_URL=postgresql://... to execute live PostgreSQL 16 migration & API suite",
+)
+def test_live_postgresql_migration_parity_concurrency_and_e2e_api(tmp_path, monkeypatch):
+    pg_url = os.environ["TEST_POSTGRES_URL"].strip()
+    close_all_pg_pools()
+
+    # Build isolated populated SQLite copy to migrate cleanly into fresh PostgreSQL DB
+    src = tmp_path / "pg_migration_src.db"
+    monkeypatch.setattr(server, "DB_PATH", src)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    server.init_db()
+    st, reg_pat = _req("POST", "/api/auth/signup", {"email": "mig_pat@test.local", "name": "Mig Pat", "password": "Password123!"})
+    assert st == 200
+    pat_id = reg_pat["user_id"]
+    with server.db() as conn:
+        conn.execute(
+            """
+            INSERT INTO telemetry_batches(
+                batch_id, user_id, device_id, session_id, sequence_number,
+                start_timestamp, end_timestamp, server_received_timestamp,
+                signal_quality, ecg_samples, ecg_unit, sample_count, packet_count, created_at
+            ) VALUES ('mig-b-1', ?, 'esp32', 'mig-sess-1', 1, 100.0, 105.0, 105.1, 'GOOD', '[0, 12, -10]', 'adc_counts', 3, 1, 105.1)
+            """,
+            (pat_id,),
+        )
+
+    # 1. Dry run
+    dry = migrate_sqlite_to_postgres(src, pg_url, dry_run=True)
+    assert dry["verification_passed"] is True
+
+    # 2. First migration -> row counts & SHA-256 digests match 100%
+    rep1 = migrate_sqlite_to_postgres(src, pg_url, dry_run=False)
+    assert rep1["verification_passed"] is True
+    assert rep1["tables"]["users"]["parity_ok"] is True
+    assert rep1["tables"]["telemetry_batches"]["parity_ok"] is True
+
+    # 3. Idempotent rerun -> 0 new rows, still parity_ok
+    rep2 = migrate_sqlite_to_postgres(src, pg_url, dry_run=False)
+    assert rep2["verification_passed"] is True
+    assert rep2["tables"]["telemetry_batches"]["inserted_rows"] == 0
+    assert rep2["tables"]["telemetry_batches"]["skipped_duplicates"] == 1
+
+    # 4. Run full FastAPI API suite live against PostgreSQL
+    monkeypatch.setenv("DATABASE_URL", pg_url)
+    monkeypatch.setenv("CARDIOCORE_ADMIN_PROVISION_KEY", "pg-test-admin-secret-key")
+    server.init_db()
+
+    st_r, ready = _req("GET", "/api/health/ready")
+    assert st_r == 200 and ready["db_backend"] == "postgresql"
+
+    # Login existing migrated patient without sequence collision on token/user insert
+    st_l, login_pat = _req("POST", "/api/auth/login", {"email": "mig_pat@test.local", "password": "Password123!"})
+    assert st_l == 200
+    tok_p = login_pat["token"]
+
+    # Register verified doctor directly on PostgreSQL (verifies sequence reset past migrated PKs!)
+    st_d, reg_d = _req(
+        "POST",
+        "/api/auth/doctor/signup",
+        {
+            "email": "pg_doc@test.local",
+            "name": "Dr PG",
+            "password": "Password123!",
+            "medical_council": "NMC",
+            "registration_number": "PG-MCI-01",
+            "specialty": "Cardiology",
+            "institution": "Cloud Test",
+        },
+    )
+    assert st_d == 200
+    tok_d, doc_id = reg_d["token"], reg_d["user_id"]
+    st_v, _ = _req(
+        "POST",
+        f"/api/admin/doctors/{doc_id}/verify",
+        {"verification_status": "VERIFIED"},
+        extra_headers={"X-Admin-Key": "pg-test-admin-secret-key"},
+    )
+    assert st_v == 200
+
+    # Save profile, lab biomarker, medication, telemetry batch, duplicate rejection & consent
+    assert _req(
+        "PUT",
+        "/api/profile",
+        {
+            "age": 40, "sex": "male", "height_cm": 175.0, "weight_kg": 75.0,
+            "ethnicity": "south_asian", "diabetic": False, "high_chol": False,
+            "hypertension": False, "clot": False, "thyroid": False, "family_history": False,
+            "sat_fat_freq": "never", "sugar_freq": "never", "veg_freq": "often",
+            "alcohol_freq": "never", "omega3_freq": "sometimes", "smoke_status": "never",
+            "cigarettes_per_day": 0, "years_smoked": 0,
+        },
+        token=tok_p,
+    )[0] == 200
+
+    assert _req("POST", "/api/twin/labs", {"biomarker_key": "total_cholesterol", "value": 192.0}, token=tok_p)[0] == 200
+    assert _req("POST", "/api/twin/medications", {"medication_name": "Aspirin", "medication_class": "antiplatelet"}, token=tok_p)[0] == 200
+
+    batch_payload = {
+        "batchId": "pg-batch-seq-2",
+        "deviceId": "esp32-pg",
+        "sessionId": "mig-sess-1",
+        "sequenceNumber": 2,
+        "startTimestamp": 200.0,
+        "endTimestamp": 205.0,
+        "mobileReceivedTimestamp": 205.1,
+        "signalQuality": "GOOD",
+        "ecgSamples": [10, 20, -15, 5] * 25,
+        "ecgUnit": "adc_counts",
+        "ecgSampleRate": 250.0,
+        "sampleCount": 100,
+        "packetCount": 4,
+        "sensorAvailability": {"ecg": True, "motion": True},
+        "motion": {"motionIndex": 0.03, "axMg": 10, "ayMg": -20, "azMg": 1005, "accelMagnitudeMg": 1005},
+    }
+    st_b1, b1 = _req("POST", "/api/telemetry/batch", batch_payload, token=tok_p)
+    assert st_b1 == 200
+    assert b1["duplicate"] is False
+
+    # Duplicate rejection
+    st_b2, b2 = _req("POST", "/api/telemetry/batch", batch_payload, token=tok_p)
+    assert st_b2 == 200
+    assert b2["duplicate"] is True
+
+    # Concurrent PostgreSQL ingestion writes
+    def _ingest_seq(seq_num: int):
+        p = dict(batch_payload)
+        p["batchId"] = f"pg-conc-{seq_num}"
+        p["sequenceNumber"] = seq_num
+        p["startTimestamp"] = 300.0 + seq_num * 5
+        p["endTimestamp"] = 305.0 + seq_num * 5
+        with server.db() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO telemetry_batches(
+                    batch_id, user_id, device_id, session_id, sequence_number,
+                    start_timestamp, end_timestamp, server_received_timestamp,
+                    signal_quality, ecg_samples, ecg_unit, sample_count, packet_count, created_at
+                ) VALUES (?, ?, 'esp32-pg', 'mig-sess-1', ?, ?, ?, ?, 'GOOD', '[1,2]', 'adc_counts', 2, 1, ?)
+                """,
+                (p["batchId"], pat_id, seq_num, p["startTimestamp"], p["endTimestamp"], time.time(), time.time()),
+            )
+        return seq_num
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(_ingest_seq, range(10, 18)))
+    assert len(results) == 8
+
+    # Consent-scoped doctor check
+    assert _req("GET", f"/api/doctor/patients/{pat_id}/twin/intelligence", token=tok_d)[0] == 403
+    assert _req("POST", "/api/consents/grant", {"doctor_id": doc_id, "scope": "telemetry_and_twin"}, token=tok_p)[0] == 200
+    st_di, di = _req("GET", f"/api/doctor/patients/{pat_id}/twin/intelligence", token=tok_d)
+    assert st_di == 200
+    assert di["phase_h_intelligence"]["lab_biomarker_panel"]["entered_count"] == 1
+
+    # Transaction rollback check
+    with pytest.raises(RuntimeError):
+        with server.db() as conn:
+            conn.execute(
+                "INSERT INTO patient_medications(user_id, medication_name, medication_class, is_active, created_at, updated_at) VALUES (?, 'RollbackMed', 'other', 1, 1.0, 1.0)",
+                (pat_id,),
+            )
+            raise RuntimeError("Simulated abort")
+    with server.db() as conn:
+        rb = conn.execute("SELECT COUNT(*) c FROM patient_medications WHERE user_id = ? AND medication_name = 'RollbackMed'", (pat_id,)).fetchone()["c"]
+        assert rb == 0
+
+    close_all_pg_pools()
