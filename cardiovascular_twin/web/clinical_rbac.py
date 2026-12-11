@@ -17,7 +17,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional
 
 from fastapi import APIRouter, Header, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from telemetry.db_compat import DB_INTEGRITY_ERRORS
 from telemetry.ops import AUTH_RATE_LIMITER, METRICS
@@ -42,6 +42,12 @@ class DoctorSignupIn(BaseModel):
     medical_council: str = Field(min_length=2, max_length=120)
     registration_number: str = Field(min_length=3, max_length=64)
     institution: str = Field(min_length=2, max_length=120)
+
+
+class DoctorAdminProvisionIn(DoctorSignupIn):
+    """Strict admin clinician provisioning payload; rejects role/verification escalation fields."""
+
+    model_config = ConfigDict(extra="forbid")
 
 
 class DoctorVerifyIn(BaseModel):
@@ -237,25 +243,89 @@ def build_clinical_rbac_router(
     # ------------------------------------------------------------------ #
     # Clinician Authentication & Explicit Verification
     # ------------------------------------------------------------------ #
-    @router.post("/api/auth/doctor/signup")
-    def doctor_signup(body: DoctorSignupIn):
-        if os.environ.get("CARDIOCORE_DISABLE_PUBLIC_SIGNUP", "").strip().lower() in ("1", "true", "yes", "on"):
-            raise HTTPException(403, "Public clinician registration is disabled in restricted staging.")
+    def _require_admin_provision_key(
+        x_admin_key: Optional[str],
+        *,
+        action: str,
+        resource: str,
+        min_length: int = 1,
+    ) -> None:
+        if not AUTH_RATE_LIMITER.check_and_record(f"admin:{action}", max_requests=int(os.environ.get("CARDIOCORE_ADMIN_RATE_LIMIT", "30") or 30)):
+            METRICS.inc("auth_rate_limited_total")
+            raise HTTPException(429, "Too many administrative requests. Please retry shortly.")
+        expected = os.environ.get("CARDIOCORE_ADMIN_PROVISION_KEY", "").strip()
+        if len(expected) < min_length:
+            raise HTTPException(
+                503,
+                "Doctor provisioning is disabled (CARDIOCORE_ADMIN_PROVISION_KEY is not configured).",
+            )
+        if not x_admin_key or not hmac.compare_digest(x_admin_key.strip(), expected):
+            with db_fn() as conn:
+                log_audit_event(
+                    conn,
+                    actor_user_id=None,
+                    actor_role="admin",
+                    action=action,
+                    outcome="DENIED",
+                    resource=resource,
+                    detail="Invalid X-Admin-Key",
+                )
+            raise HTTPException(403, "Invalid provisioning key")
+
+    def _create_doctor_account(
+        body: DoctorSignupIn,
+        *,
+        actor_role: str,
+        action: str,
+        resource: str,
+        detail: str,
+        issue_token: bool,
+    ) -> Dict[str, Any]:
         email = body.email.strip().lower()
         if not email_regex.match(email):
             raise HTTPException(422, "Please enter a valid work email address")
 
-        salt = secrets.token_hex(16)
-        raw_token = secrets.token_urlsafe(32)
-        token_hash = hash_session_token(raw_token)
-        now = time.time()
+        clean_name = body.name.strip()
+        clean_specialty = body.specialty.strip()
+        clean_council = body.medical_council.strip()
         reg_num = body.registration_number.strip()
+        clean_institution = body.institution.strip()
+        if (
+            len(clean_name) < 2
+            or len(clean_specialty) < 2
+            or len(clean_council) < 2
+            or len(reg_num) < 3
+            or len(clean_institution) < 2
+        ):
+            raise HTTPException(422, "Clinician profile fields must not be blank.")
+
+        salt = secrets.token_hex(16)
+        raw_token = secrets.token_urlsafe(32) if issue_token else None
+        token_hash = hash_session_token(raw_token) if raw_token else None
+        now = time.time()
 
         try:
             with db_fn() as conn:
+                existing_user = conn.execute(
+                    "SELECT id, role FROM users WHERE email = ?",
+                    (email,),
+                ).fetchone()
+                if existing_user is not None:
+                    existing_role = (existing_user["role"] or "patient").strip().lower()
+                    if existing_role != "doctor":
+                        raise HTTPException(409, "An account with this email already exists with a different role")
+                    raise HTTPException(409, "Doctor email or medical registration number already exists")
+
+                existing_reg = conn.execute(
+                    "SELECT user_id FROM doctor_profiles WHERE registration_number = ?",
+                    (reg_num,),
+                ).fetchone()
+                if existing_reg is not None:
+                    raise HTTPException(409, "Doctor email or medical registration number already exists")
+
                 cur = conn.execute(
                     "INSERT INTO users(email, name, pw_hash, salt, created_at, role) VALUES (?,?,?,?,?,?)",
-                    (email, body.name.strip(), hash_password_fn(body.password, salt), salt, now, "doctor"),
+                    (email, clean_name, hash_password_fn(body.password, salt), salt, now, "doctor"),
                 )
                 uid = int(cur.lastrowid)
                 conn.execute(
@@ -267,37 +337,77 @@ def build_clinical_rbac_router(
                     """,
                     (
                         uid,
-                        body.name.strip(),
-                        body.specialty.strip(),
-                        body.medical_council.strip(),
+                        clean_name,
+                        clean_specialty,
+                        clean_council,
                         reg_num,
-                        body.institution.strip(),
+                        clean_institution,
                         now,
                     ),
                 )
-                conn.execute("INSERT INTO tokens VALUES (?, ?, ?)", (token_hash, uid, now + token_ttl))
+                if token_hash is not None:
+                    conn.execute("INSERT INTO tokens VALUES (?, ?, ?)", (token_hash, uid, now + token_ttl))
                 log_audit_event(
                     conn,
                     actor_user_id=uid,
-                    actor_role="doctor",
-                    action="DOCTOR_SIGNUP",
+                    actor_role=actor_role,
+                    action=action,
                     outcome="SUCCESS",
-                    resource="/api/auth/doctor/signup",
-                    detail="Created with verification_status=PENDING",
+                    resource=resource,
+                    detail=detail,
                 )
                 doc_prof = conn.execute("SELECT * FROM doctor_profiles WHERE user_id = ?", (uid,)).fetchone()
+        except HTTPException:
+            raise
         except DB_INTEGRITY_ERRORS:
             raise HTTPException(409, "Doctor email or medical registration number already exists")
 
-        return {
-            "token": raw_token,
+        out: Dict[str, Any] = {
             "user_id": uid,
             "role": "doctor",
-            "name": body.name.strip(),
+            "name": clean_name,
             "email": email,
             "verification_status": "PENDING",
             "doctor_profile": _format_doctor_profile(doc_prof),
         }
+        if raw_token is not None:
+            out["token"] = raw_token
+        return out
+
+    @router.post("/api/auth/doctor/signup")
+    def doctor_signup(body: DoctorSignupIn):
+        if os.environ.get("CARDIOCORE_DISABLE_PUBLIC_SIGNUP", "").strip().lower() in ("1", "true", "yes", "on"):
+            raise HTTPException(403, "Public clinician registration is disabled in restricted staging.")
+        return _create_doctor_account(
+            body,
+            actor_role="doctor",
+            action="DOCTOR_SIGNUP",
+            resource="/api/auth/doctor/signup",
+            detail="Created with verification_status=PENDING",
+            issue_token=True,
+        )
+
+    @router.post("/api/admin/doctors/provision")
+    def admin_provision_doctor(
+        body: DoctorAdminProvisionIn,
+        x_admin_key: Optional[str] = Header(None, alias="X-Admin-Key"),
+    ):
+        """Administrator-only synthetic staging clinician provisioning (always starts PENDING)."""
+        _require_admin_provision_key(
+            x_admin_key,
+            action="ADMIN_DOCTOR_PROVISION",
+            resource="/api/admin/doctors/provision",
+            min_length=16,
+        )
+        res = _create_doctor_account(
+            body,
+            actor_role="admin",
+            action="ADMIN_DOCTOR_PROVISION",
+            resource="/api/admin/doctors/provision",
+            detail="Admin-provisioned with verification_status=PENDING",
+            issue_token=False,
+        )
+        return {"ok": True, **res}
 
     @router.post("/api/auth/doctor/login")
     def doctor_login(body: Dict[str, Any]):
@@ -363,24 +473,12 @@ def build_clinical_rbac_router(
         x_admin_key: Optional[str] = Header(None, alias="X-Admin-Key"),
     ):
         """Explicit administrator/provisioning endpoint requiring CARDIOCORE_ADMIN_PROVISION_KEY env var."""
-        expected = os.environ.get("CARDIOCORE_ADMIN_PROVISION_KEY", "").strip()
-        if not expected:
-            raise HTTPException(
-                503,
-                "Doctor provisioning is disabled (CARDIOCORE_ADMIN_PROVISION_KEY is not configured).",
-            )
-        if not x_admin_key or not hmac.compare_digest(x_admin_key.strip(), expected):
-            with db_fn() as conn:
-                log_audit_event(
-                    conn,
-                    actor_user_id=None,
-                    actor_role="admin",
-                    action="DOCTOR_VERIFY",
-                    outcome="DENIED",
-                    resource=f"/api/admin/doctors/{doctor_user_id}/verify",
-                    detail="Invalid X-Admin-Key",
-                )
-            raise HTTPException(403, "Invalid provisioning key")
+        _require_admin_provision_key(
+            x_admin_key,
+            action="DOCTOR_VERIFY",
+            resource=f"/api/admin/doctors/{doctor_user_id}/verify",
+            min_length=1,
+        )
 
         with db_fn() as conn:
             doc_user = conn.execute("SELECT * FROM users WHERE id = ?", (doctor_user_id,)).fetchone()

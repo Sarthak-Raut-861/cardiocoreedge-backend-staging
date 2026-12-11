@@ -515,6 +515,110 @@ def test_cloud_staging_restricted_role_readonly_readiness_and_fail_closed(monkey
             row = conn.execute("SELECT email FROM users WHERE email = 'existing_pat@test.local'").fetchone()
             assert row is not None and row["email"] == "existing_pat@test.local"
 
+        # Restricted PostgreSQL role can execute admin doctor provisioning & verification cleanly while public signup stays locked
+        AUTH_RATE_LIMITER.reset()
+        st_pub_d, _ = _req(
+            "POST",
+            "/api/auth/doctor/signup",
+            {
+                "email": "pub_doc@test.local",
+                "name": "Dr Public",
+                "password": "Password123!",
+                "specialty": "Cardiology",
+                "medical_council": "NMC",
+                "registration_number": "PG-PUB-1",
+                "institution": "Test",
+            },
+        )
+        assert st_pub_d == 403
+
+        st_bad_key, _ = _req(
+            "POST",
+            "/api/admin/doctors/provision",
+            {
+                "email": "pg_prov_doc@test.local",
+                "name": "Dr PG Prov",
+                "password": "Password123!",
+                "specialty": "Cardiology",
+                "medical_council": "NMC",
+                "registration_number": "PG-PROV-01",
+                "institution": "Staging Clinic",
+            },
+            extra_headers={"X-Admin-Key": "wrong-key"},
+        )
+        assert st_bad_key == 403
+
+        st_esc, _ = _req(
+            "POST",
+            "/api/admin/doctors/provision",
+            {
+                "email": "pg_esc_doc@test.local",
+                "name": "Dr Esc",
+                "password": "Password123!",
+                "specialty": "Cardiology",
+                "medical_council": "NMC",
+                "registration_number": "PG-ESC-01",
+                "institution": "Staging Clinic",
+                "verification_status": "VERIFIED",
+                "role": "admin",
+            },
+            extra_headers={"X-Admin-Key": "stage3a-restricted-admin-key-32"},
+        )
+        assert st_esc == 422
+
+        st_prov_d, prov_d = _req(
+            "POST",
+            "/api/admin/doctors/provision",
+            {
+                "email": "pg_prov_doc@test.local",
+                "name": "Dr PG Prov",
+                "password": "Password123!",
+                "specialty": "Cardiology",
+                "medical_council": "NMC",
+                "registration_number": "PG-PROV-01",
+                "institution": "Staging Clinic",
+            },
+            extra_headers={"X-Admin-Key": "stage3a-restricted-admin-key-32"},
+        )
+        assert st_prov_d == 200
+        assert prov_d["ok"] is True
+        assert prov_d["role"] == "doctor"
+        assert prov_d["verification_status"] == "PENDING"
+        assert "token" not in prov_d
+
+        st_dl, dl_body = _req(
+            "POST",
+            "/api/auth/doctor/login",
+            {"email": "pg_prov_doc@test.local", "password": "Password123!"},
+        )
+        assert st_dl == 200 and dl_body["verification_status"] == "PENDING"
+        assert _req("GET", "/api/doctor/patients", token=dl_body["token"])[0] == 403
+
+        st_ver_d, ver_body = _req(
+            "POST",
+            f"/api/admin/doctors/{prov_d['user_id']}/verify",
+            {"verification_status": "VERIFIED"},
+            extra_headers={"X-Admin-Key": "stage3a-restricted-admin-key-32"},
+        )
+        assert st_ver_d == 200 and ver_body["doctor_profile"]["verification_status"] == "VERIFIED"
+        assert _req("GET", "/api/doctor/patients", token=dl_body["token"])[0] == 200
+
+        # Role conflict with existing patient email
+        assert _req(
+            "POST",
+            "/api/admin/doctors/provision",
+            {
+                "email": "existing_pat@test.local",
+                "name": "Dr Conflict",
+                "password": "Password123!",
+                "specialty": "Cardiology",
+                "medical_council": "NMC",
+                "registration_number": "PG-CONF-01",
+                "institution": "Staging Clinic",
+            },
+            extra_headers={"X-Admin-Key": "stage3a-restricted-admin-key-32"},
+        )[0] == 409
+
         # 4. Outdated/missing Alembic revision fails closed with sanitized error & HTTP 503 readiness
         with psycopg.connect(iso_owner_url) as oconn:
             with oconn.cursor() as cur:
@@ -660,3 +764,122 @@ def test_pg_error_redaction_and_pool_retry_diagnostics(monkeypatch):
     assert secret_pw not in json.dumps(body)
     monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.setenv("CARDIOCORE_ENV", "development")
+
+
+def test_admin_clinician_provisioning_validation_conflicts_rollback_and_audit(monkeypatch, tmp_path):
+    """Comprehensive verification for POST /api/admin/doctors/provision across SQLite."""
+    import clinical_rbac
+
+    monkeypatch.setenv("CARDIOCORE_ENV", "development")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setattr(server, "DB_PATH", tmp_path / "admin_prov_doc.db")
+    monkeypatch.setenv("CARDIOCORE_DISABLE_PUBLIC_SIGNUP", "true")
+    monkeypatch.setenv("CARDIOCORE_ADMIN_RATE_LIMIT", "25")
+    AUTH_RATE_LIMITER.reset()
+    server.init_db()
+
+    base_doc = {
+        "email": "  Staging.Doctor1@CardioCore.Test ",
+        "name": "Dr. Staging Verified",
+        "password": "UniqueDocPassword!23",
+        "specialty": "Cardiology",
+        "medical_council": "NMC-Staging",
+        "registration_number": "STG-DOC-001",
+        "institution": "CardioCore Staging",
+    }
+
+    # 1. Missing or weak (<16) CARDIOCORE_ADMIN_PROVISION_KEY fails closed with 503
+    monkeypatch.delenv("CARDIOCORE_ADMIN_PROVISION_KEY", raising=False)
+    assert _req("POST", "/api/admin/doctors/provision", base_doc, extra_headers={"X-Admin-Key": "any"})[0] == 503
+    monkeypatch.setenv("CARDIOCORE_ADMIN_PROVISION_KEY", "short-key")
+    assert _req("POST", "/api/admin/doctors/provision", base_doc, extra_headers={"X-Admin-Key": "short-key"})[0] == 503
+
+    admin_key = "stage4b1-strong-admin-provision-key-99"
+    monkeypatch.setenv("CARDIOCORE_ADMIN_PROVISION_KEY", admin_key)
+
+    # 2. Missing or wrong X-Admin-Key fails closed (403) and records DENIED audit log without leaking key
+    assert _req("POST", "/api/admin/doctors/provision", base_doc)[0] == 403
+    assert _req("POST", "/api/admin/doctors/provision", base_doc, extra_headers={"X-Admin-Key": "wrong-admin-key"})[0] == 403
+    with server.db() as conn:
+        denied = conn.execute(
+            "SELECT outcome, resource, detail FROM access_audit_logs WHERE action = 'ADMIN_DOCTOR_PROVISION' AND outcome = 'DENIED' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        assert denied is not None
+        assert denied["resource"] == "/api/admin/doctors/provision"
+        assert "wrong-admin-key" not in (denied["detail"] or "")
+
+    # 3. Invalid inputs (email, password length, blank fields) & privilege escalation rejected (422)
+    assert _req("POST", "/api/admin/doctors/provision", {**base_doc, "email": "not-an-email"}, extra_headers={"X-Admin-Key": admin_key})[0] == 422
+    assert _req("POST", "/api/admin/doctors/provision", {**base_doc, "password": "short"}, extra_headers={"X-Admin-Key": admin_key})[0] == 422
+    assert _req("POST", "/api/admin/doctors/provision", {**base_doc, "name": "   "}, extra_headers={"X-Admin-Key": admin_key})[0] == 422
+    assert _req("POST", "/api/admin/doctors/provision", {**base_doc, "verification_status": "VERIFIED", "role": "admin"}, extra_headers={"X-Admin-Key": admin_key})[0] == 422
+
+    # 4. Authorized provisioning succeeds with normalized email, PENDING status, zero secret/token exposure, and SUCCESS audit entry
+    st_ok, created = _req("POST", "/api/admin/doctors/provision", base_doc, extra_headers={"X-Admin-Key": admin_key})
+    assert st_ok == 200
+    assert created["ok"] is True
+    assert created["email"] == "staging.doctor1@cardiocore.test"
+    assert created["role"] == "doctor"
+    assert created["verification_status"] == "PENDING"
+    assert created["doctor_profile"]["verification_status"] == "PENDING"
+    assert "token" not in created
+    assert base_doc["password"] not in json.dumps(created)
+    assert admin_key not in json.dumps(created)
+
+    with server.db() as conn:
+        ok_audit = conn.execute(
+            "SELECT actor_user_id, actor_role, outcome, detail FROM access_audit_logs WHERE action = 'ADMIN_DOCTOR_PROVISION' AND outcome = 'SUCCESS'"
+        ).fetchone()
+        assert ok_audit is not None
+        assert ok_audit["actor_user_id"] == created["user_id"]
+        assert ok_audit["actor_role"] == "admin"
+        assert base_doc["password"] not in (ok_audit["detail"] or "")
+
+    # 5. Public signups stay blocked, pending clinician logs in but cannot access /api/doctor/patients until verified
+    assert _req("POST", "/api/auth/signup", {"email": "pub_p@cardiocore.test", "name": "Pub P", "password": "Password123!"})[0] == 403
+    assert _req("POST", "/api/auth/doctor/signup", base_doc)[0] == 403
+
+    st_dlog, dlog = _req("POST", "/api/auth/doctor/login", {"email": "staging.doctor1@cardiocore.test", "password": base_doc["password"]})
+    assert st_dlog == 200 and dlog["verification_status"] == "PENDING"
+    assert _req("GET", "/api/doctor/patients", token=dlog["token"])[0] == 403
+
+    # 6. Duplicate email & duplicate registration_number rejected cleanly (409)
+    assert _req("POST", "/api/admin/doctors/provision", {**base_doc, "registration_number": "STG-DOC-999"}, extra_headers={"X-Admin-Key": admin_key})[0] == 409
+    assert _req("POST", "/api/admin/doctors/provision", {**base_doc, "email": "staging.doctor2@cardiocore.test"}, extra_headers={"X-Admin-Key": admin_key})[0] == 409
+
+    # 7. Existing patient provisioning works & mutual patient<->doctor role conflicts reject (409)
+    st_pat, pat = _req(
+        "POST",
+        "/api/admin/patients/provision",
+        {"email": "staging.pat1@cardiocore.test", "name": "Staging Pat", "password": "UniquePatPassword!23"},
+        extra_headers={"X-Admin-Key": admin_key},
+    )
+    assert st_pat == 200 and pat["role"] == "patient"
+    assert _req("POST", "/api/admin/doctors/provision", {**base_doc, "email": "staging.pat1@cardiocore.test", "registration_number": "STG-DOC-CONFLICT"}, extra_headers={"X-Admin-Key": admin_key})[0] == 409
+    assert _req("POST", "/api/admin/patients/provision", {"email": "staging.doctor1@cardiocore.test", "name": "Conflict Pat", "password": "Password123!"}, extra_headers={"X-Admin-Key": admin_key})[0] == 409
+
+    # 8. Transaction rollback on failure prevents orphaned `users` record
+    orig_audit = clinical_rbac.log_audit_event
+
+    def broken_audit(conn, **kwargs):
+        if kwargs.get("action") == "ADMIN_DOCTOR_PROVISION" and kwargs.get("outcome") == "SUCCESS":
+            raise RuntimeError("simulated downstream profile/audit write failure")
+        return orig_audit(conn, **kwargs)
+
+    monkeypatch.setattr(clinical_rbac, "log_audit_event", broken_audit)
+    rollback_doc = {**base_doc, "email": "rollback.doc@cardiocore.test", "registration_number": "STG-RB-01"}
+    with pytest.raises((RuntimeError, BaseExceptionGroup)):
+        _req("POST", "/api/admin/doctors/provision", rollback_doc, extra_headers={"X-Admin-Key": admin_key})
+    monkeypatch.setattr(clinical_rbac, "log_audit_event", orig_audit)
+
+    with server.db() as conn:
+        orphan = conn.execute("SELECT id FROM users WHERE email = 'rollback.doc@cardiocore.test'").fetchone()
+        assert orphan is None, "Failed transaction left an orphaned user record!"
+
+    # 9. Verify administrative rate limiting returns 429 cleanly
+    AUTH_RATE_LIMITER.reset()
+    monkeypatch.setenv("CARDIOCORE_ADMIN_RATE_LIMIT", "2")
+    assert _req("POST", "/api/admin/doctors/provision", base_doc, extra_headers={"X-Admin-Key": "bad1"})[0] == 403
+    assert _req("POST", "/api/admin/doctors/provision", base_doc, extra_headers={"X-Admin-Key": "bad2"})[0] == 403
+    assert _req("POST", "/api/admin/doctors/provision", base_doc, extra_headers={"X-Admin-Key": admin_key})[0] == 429
+    AUTH_RATE_LIMITER.reset()
