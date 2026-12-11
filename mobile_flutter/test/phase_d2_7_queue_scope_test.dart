@@ -115,7 +115,8 @@ void main() {
       final blockedLegacy = await sync.flushQueue();
       expect(blockedLegacy, isFalse);
       expect(transport.sendCount, 1);
-      expect(queue.pendingCount, 1);
+      expect(queue.pendingCount, 0);
+      expect(queue.quarantinedCount, 1);
     } finally {
       await tmpDir.delete(recursive: true);
     }

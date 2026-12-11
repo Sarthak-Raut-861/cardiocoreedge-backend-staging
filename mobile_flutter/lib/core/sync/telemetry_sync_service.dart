@@ -12,10 +12,19 @@ class SyncStatusSnapshot {
   final bool isWearableMode;
   final bool isSyncing;
   final int pendingCount;
+  final int activePendingCount;
+  final int otherScopePendingCount;
+  final int quarantinedCount;
+  final int quarantinedSamples;
   final int uploadedBatches;
   final int uploadedSamples;
   final int droppedBatches;
   final int droppedSamples;
+  final int historicalUploadedBatches;
+  final int historicalUploadedSamples;
+  final int historicalDroppedBatches;
+  final int historicalDroppedSamples;
+  final String? legacyBackupPath;
   final String? lastDropReason;
   final String? lastSyncedAtIso;
   final String? lastError;
@@ -30,10 +39,19 @@ class SyncStatusSnapshot {
     required this.isWearableMode,
     required this.isSyncing,
     required this.pendingCount,
+    this.activePendingCount = 0,
+    this.otherScopePendingCount = 0,
+    this.quarantinedCount = 0,
+    this.quarantinedSamples = 0,
     required this.uploadedBatches,
     required this.uploadedSamples,
     required this.droppedBatches,
     required this.droppedSamples,
+    this.historicalUploadedBatches = 0,
+    this.historicalUploadedSamples = 0,
+    this.historicalDroppedBatches = 0,
+    this.historicalDroppedSamples = 0,
+    this.legacyBackupPath,
     this.lastDropReason,
     this.lastSyncedAtIso,
     this.lastError,
@@ -123,15 +141,40 @@ class TelemetrySyncService {
   String get activeSessionId => _sessionId;
   int get bufferedSamplesCount => _ecgBuffer.length;
 
+  String _activeOrigin() {
+    final fromClient = _normalizeBackendOrigin(_apiClient.config.baseUrl);
+    if (fromClient.isNotEmpty) return fromClient;
+    return _normalizeBackendOrigin(_queue.savedBaseUrl);
+  }
+
   SyncStatusSnapshot snapshot() {
+    final origin = _activeOrigin();
+    final uid = _queue.savedUserId;
+    final email = _queue.savedUserEmail;
+    final hasResolvedScope = origin.isNotEmpty && uid != null;
+    final activePending = hasResolvedScope
+        ? _queue.countPendingForScope(origin, uid, email: email)
+        : _queue.pendingCount;
+    final otherScopePending =
+        hasResolvedScope ? _queue.countOtherScopePending(origin, uid, email: email) : 0;
+
     return SyncStatusSnapshot(
       isWearableMode: _isWearableMode,
       isSyncing: _isFlushingQueue,
-      pendingCount: _queue.pendingCount,
+      pendingCount: activePending,
+      activePendingCount: activePending,
+      otherScopePendingCount: otherScopePending,
+      quarantinedCount: _queue.quarantinedCount,
+      quarantinedSamples: _queue.quarantinedSamples,
       uploadedBatches: _queue.uploadedBatches,
       uploadedSamples: _queue.uploadedSamples,
       droppedBatches: _queue.droppedBatches,
       droppedSamples: _queue.droppedSamples,
+      historicalUploadedBatches: _queue.historicalUploadedBatches,
+      historicalUploadedSamples: _queue.historicalUploadedSamples,
+      historicalDroppedBatches: _queue.historicalDroppedBatches,
+      historicalDroppedSamples: _queue.historicalDroppedSamples,
+      legacyBackupPath: _queue.legacyBackupFilePath,
       lastDropReason: _queue.lastDropReason,
       lastSyncedAtIso: _queue.lastSyncedAtIso,
       lastError: _lastError,
@@ -156,6 +199,8 @@ class TelemetrySyncService {
       try {
         _apiClient.setBaseUrl(_queue.savedBaseUrl);
       } catch (_) {}
+    } else if (_queue.savedBaseUrl.isEmpty && _apiClient.isConfigured) {
+      _queue.savedBaseUrl = _apiClient.config.baseUrl;
     }
     if ((_queue.savedToken ?? '').isNotEmpty && !_apiClient.hasToken) {
       _apiClient.setToken(_queue.savedToken);
@@ -387,6 +432,10 @@ class TelemetrySyncService {
           ? 'POOR'
           : (_ecgBuffer.isNotEmpty ? _sqiToWireString(_worstSqi) : 'UNKNOWN');
 
+      final ownerOrigin = _activeOrigin();
+      final ownerUserId = _queue.savedUserId;
+      final isAttributed = ownerOrigin.isNotEmpty && ownerUserId != null;
+
       final batch = TelemetryBatchPayload(
         schemaVersion: '1.1.0',
         batchId: '${_sessionId}_seq_$seq',
@@ -419,16 +468,14 @@ class TelemetrySyncService {
         accelMagnitudeMg: _latestMotion?.magnitudeMg,
         motionIndex: _latestMotion?.motionIndex,
         activityLevel: _latestMotion?.activityLevel,
-        ownerBackendUrl: _normalizeBackendOrigin(
-          _apiClient.config.baseUrl.isNotEmpty ? _apiClient.config.baseUrl : _queue.savedBaseUrl,
-        ),
-        ownerUserId: _queue.savedUserId,
+        ownerBackendUrl: ownerOrigin,
+        ownerUserId: ownerUserId,
         ownerUserEmail: (_queue.savedUserEmail ?? '').isNotEmpty ? _queue.savedUserEmail : null,
       );
 
       _resetWorkingAccumulator();
       _latestMotion = null;
-      await _queue.enqueue(batch);
+      await _queue.enqueue(batch, quarantineIfUnattributed: !isAttributed);
       _emitStatus();
     }
 
@@ -437,53 +484,48 @@ class TelemetrySyncService {
 
   Future<bool> flushQueue() async {
     await _queue.load();
-    if (_isFlushingQueue || _queue.pendingCount == 0) {
-      return _queue.pendingCount == 0;
-    }
-    if (!_apiClient.isConfigured || !_apiClient.hasToken) {
+    if (_isFlushingQueue) {
       return false;
+    }
+
+    final currentOrigin = _activeOrigin();
+    final currentUserId = _queue.savedUserId;
+    final currentEmail = (_queue.savedUserEmail ?? '').trim().toLowerCase();
+
+    if (!_apiClient.isConfigured || !_apiClient.hasToken || currentOrigin.isEmpty || currentUserId == null) {
+      if (_queue.pendingCount > 0 && currentOrigin.isNotEmpty && currentUserId == null) {
+        _lastError =
+            'Ownership guard: active server or immutable account identity is unresolved; sign in to resume uploads.';
+        _emitStatus();
+      }
+      return false;
+    }
+
+    if (_queue.savedBaseUrl != currentOrigin) {
+      _queue.savedBaseUrl = currentOrigin;
     }
 
     _isFlushingQueue = true;
     _emitStatus();
 
     try {
-      while (_queue.pendingCount > 0) {
-        final next = _queue.peekHead();
+      // Quarantine any unattributed legacy entries so they cannot block cloud uploads
+      // or consume active queue capacity, while keeping lossless JSON backup intact.
+      final quarantinedNow = await _queue.quarantineUnattributedBatches();
+
+      int uploadedThisFlush = 0;
+      while (true) {
+        final next = _queue.peekNextForScope(
+          origin: currentOrigin,
+          userId: currentUserId,
+          email: currentEmail,
+        );
         if (next == null) break;
-
-        final currentOrigin = _normalizeBackendOrigin(_apiClient.config.baseUrl);
-        final currentUserId = _queue.savedUserId;
-        final currentEmail = (_queue.savedUserEmail ?? '').trim().toLowerCase();
-        final itemOrigin = _normalizeBackendOrigin(next.ownerBackendUrl ?? '');
-        final itemUserId = next.ownerUserId;
-        final itemEmail = (next.ownerUserEmail ?? '').trim().toLowerCase();
-
-        // Fail closed on unresolved active identity/origin or legacy unattributed queue entries.
-        if (currentOrigin.isEmpty || currentUserId == null) {
-          _lastError =
-              'Ownership guard: active server or immutable account identity is unresolved; sign in to resume uploads.';
-          _emitStatus();
-          return false;
-        }
-        if (itemOrigin.isEmpty || itemUserId == null) {
-          _lastError =
-              'Legacy or unattributed batch (${next.batchId}) held locally: missing immutable server/account ownership metadata.';
-          _emitStatus();
-          return false;
-        }
-        if (itemOrigin != currentOrigin ||
-            itemUserId != currentUserId ||
-            (itemEmail.isNotEmpty && currentEmail.isNotEmpty && itemEmail != currentEmail)) {
-          _lastError =
-              'Scope mismatch guard: pending batch belongs to user #$itemUserId${itemEmail.isNotEmpty ? ' ($itemEmail)' : ''} @ $itemOrigin.';
-          _emitStatus();
-          return false;
-        }
 
         try {
           final ack = await _apiClient.uploadTelemetryBatch(next.toApiJson(), maxAttempts: 2);
           await _queue.markUploaded(next.batchId);
+          uploadedThisFlush += 1;
           final derivedRaw = ack['derivedEcg'];
           if (derivedRaw is Map) {
             _latestDerivedEcg = AuthoritativeDerivedEcg.fromAckJson(
@@ -509,6 +551,23 @@ class TelemetrySyncService {
             return false;
           }
           _scheduleRetry();
+          _emitStatus();
+          return false;
+        }
+      }
+
+      if (uploadedThisFlush == 0) {
+        final otherScope =
+            _queue.countOtherScopePending(currentOrigin, currentUserId, email: currentEmail);
+        if (otherScope > 0) {
+          _lastError =
+              'Scope guard: holding $otherScope pending batch(es) owned by another server/account (zero cross-scope upload).';
+          _emitStatus();
+          return false;
+        }
+        if (quarantinedNow > 0) {
+          _lastError =
+              'Legacy unattributed batch moved to quarantine (${_queue.quarantinedCount} quarantined; never assigned to active account).';
           _emitStatus();
           return false;
         }

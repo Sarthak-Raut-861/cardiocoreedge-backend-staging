@@ -348,9 +348,43 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     _kv('Mode Isolation', isDemo ? 'Demo Mode (Uploads Disabled)' : 'Wearable Mode (Live Sync)'),
-                    _kv('Pending Queue', '${sync.pendingCount} batches'),
-                    _kv('Uploaded Total', '${sync.uploadedBatches} batches (${sync.uploadedSamples} samples)'),
-                    _kv('Dropped Overflow', '${sync.droppedBatches} batches (${sync.droppedSamples} samples)'),
+                    _kv(
+                      sync.isCloudHttps ? 'Active Cloud Queue' : 'Active Scope Queue',
+                      '${sync.pendingCount}/360 batches',
+                    ),
+                    _kv(
+                      sync.isCloudHttps ? 'Cloud Uploaded' : 'Scope Uploaded',
+                      '${sync.uploadedBatches} batches (${sync.uploadedSamples} samples)',
+                    ),
+                    _kv(
+                      sync.isCloudHttps ? 'Cloud Dropped' : 'Scope Dropped',
+                      '${sync.droppedBatches} batches (${sync.droppedSamples} samples)',
+                    ),
+                    if (sync.quarantinedCount > 0)
+                      _kv(
+                        'Quarantined Legacy',
+                        '${sync.quarantinedCount} batches (${sync.quarantinedSamples} samples held)',
+                      ),
+                    if (sync.otherScopePendingCount > 0)
+                      _kv(
+                        'Other Server/Account Held',
+                        '${sync.otherScopePendingCount} batches isolated',
+                      ),
+                    if (sync.historicalUploadedBatches > 0 || sync.historicalDroppedBatches > 0)
+                      _kv(
+                        'Historical Local Total',
+                        '${sync.historicalUploadedBatches} sent (${sync.historicalUploadedSamples}) • ${sync.historicalDroppedBatches} dropped',
+                      ),
+                    if (sync.legacyBackupPath != null) ...[
+                      const SizedBox(height: 4),
+                      Text(
+                        'Legacy backup saved safely: ${sync.legacyBackupPath}',
+                        style: AppTypography.caption.copyWith(
+                          color: AppColors.textMuted,
+                          fontSize: 10,
+                        ),
+                      ),
+                    ],
                     _kv('Last Synced', sync.lastSyncedAtIso ?? 'Never'),
                     if (sync.lastError != null) ...[
                       const SizedBox(height: 6),

@@ -221,9 +221,34 @@ class ConnectedDeviceScreen extends ConsumerWidget {
                               ? AppColors.dataCyanBright
                               : AppColors.attentionAmber),
                     ),
-                    _diagRow('Pending Queue', '${sync.pendingCount} batches'),
-                    _diagRow('Uploaded Total', '${sync.uploadedBatches} batches (${sync.uploadedSamples} samples)'),
-                    _diagRow('Dropped Overflow', '${sync.droppedBatches} batches'),
+                    _diagRow(
+                      sync.isCloudHttps ? 'Active Cloud Queue' : 'Active Queue',
+                      '${sync.pendingCount}/360 batches',
+                    ),
+                    _diagRow(
+                      sync.isCloudHttps ? 'Cloud Uploaded' : 'Scope Uploaded',
+                      '${sync.uploadedBatches} batches (${sync.uploadedSamples} samples)',
+                    ),
+                    _diagRow(
+                      sync.isCloudHttps ? 'Cloud Dropped' : 'Scope Dropped',
+                      '${sync.droppedBatches} batches',
+                    ),
+                    if (sync.quarantinedCount > 0)
+                      _diagRow(
+                        'Quarantined Legacy',
+                        '${sync.quarantinedCount} batches isolated',
+                        valueColor: AppColors.attentionAmber,
+                      ),
+                    if (sync.otherScopePendingCount > 0)
+                      _diagRow(
+                        'Other Scope Held',
+                        '${sync.otherScopePendingCount} batches',
+                      ),
+                    if (sync.historicalUploadedBatches > 0)
+                      _diagRow(
+                        'Historical Local',
+                        '${sync.historicalUploadedBatches} batches (${sync.historicalUploadedSamples})',
+                      ),
                     _diagRow('Last Sync', sync.lastSyncedAtIso ?? 'Never'),
                     const SizedBox(height: AppSpacing.sm),
                     Row(

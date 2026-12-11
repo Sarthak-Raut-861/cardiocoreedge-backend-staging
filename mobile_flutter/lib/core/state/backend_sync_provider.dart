@@ -27,10 +27,18 @@ class BackendSyncState {
   final String? healthMessage;
   final bool isSyncing;
   final int pendingCount;
+  final int otherScopePendingCount;
+  final int quarantinedCount;
+  final int quarantinedSamples;
   final int uploadedBatches;
   final int uploadedSamples;
   final int droppedBatches;
   final int droppedSamples;
+  final int historicalUploadedBatches;
+  final int historicalUploadedSamples;
+  final int historicalDroppedBatches;
+  final int historicalDroppedSamples;
+  final String? legacyBackupPath;
   final String? lastDropReason;
   final String? lastSyncedAtIso;
   final String? lastError;
@@ -50,10 +58,18 @@ class BackendSyncState {
     this.healthMessage,
     this.isSyncing = false,
     this.pendingCount = 0,
+    this.otherScopePendingCount = 0,
+    this.quarantinedCount = 0,
+    this.quarantinedSamples = 0,
     this.uploadedBatches = 0,
     this.uploadedSamples = 0,
     this.droppedBatches = 0,
     this.droppedSamples = 0,
+    this.historicalUploadedBatches = 0,
+    this.historicalUploadedSamples = 0,
+    this.historicalDroppedBatches = 0,
+    this.historicalDroppedSamples = 0,
+    this.legacyBackupPath,
     this.lastDropReason,
     this.lastSyncedAtIso,
     this.lastError,
@@ -87,10 +103,18 @@ class BackendSyncState {
     String? healthMessage,
     bool? isSyncing,
     int? pendingCount,
+    int? otherScopePendingCount,
+    int? quarantinedCount,
+    int? quarantinedSamples,
     int? uploadedBatches,
     int? uploadedSamples,
     int? droppedBatches,
     int? droppedSamples,
+    int? historicalUploadedBatches,
+    int? historicalUploadedSamples,
+    int? historicalDroppedBatches,
+    int? historicalDroppedSamples,
+    String? legacyBackupPath,
     String? lastDropReason,
     String? lastSyncedAtIso,
     String? lastError,
@@ -111,10 +135,18 @@ class BackendSyncState {
       healthMessage: healthMessage ?? this.healthMessage,
       isSyncing: isSyncing ?? this.isSyncing,
       pendingCount: pendingCount ?? this.pendingCount,
+      otherScopePendingCount: otherScopePendingCount ?? this.otherScopePendingCount,
+      quarantinedCount: quarantinedCount ?? this.quarantinedCount,
+      quarantinedSamples: quarantinedSamples ?? this.quarantinedSamples,
       uploadedBatches: uploadedBatches ?? this.uploadedBatches,
       uploadedSamples: uploadedSamples ?? this.uploadedSamples,
       droppedBatches: droppedBatches ?? this.droppedBatches,
       droppedSamples: droppedSamples ?? this.droppedSamples,
+      historicalUploadedBatches: historicalUploadedBatches ?? this.historicalUploadedBatches,
+      historicalUploadedSamples: historicalUploadedSamples ?? this.historicalUploadedSamples,
+      historicalDroppedBatches: historicalDroppedBatches ?? this.historicalDroppedBatches,
+      historicalDroppedSamples: historicalDroppedSamples ?? this.historicalDroppedSamples,
+      legacyBackupPath: legacyBackupPath ?? this.legacyBackupPath,
       lastDropReason: lastDropReason ?? this.lastDropReason,
       lastSyncedAtIso: lastSyncedAtIso ?? this.lastSyncedAtIso,
       lastError: clearError ? null : (lastError ?? this.lastError),
@@ -180,28 +212,18 @@ class BackendSyncNotifier extends StateNotifier<BackendSyncState> {
       try {
         _client.setBaseUrl(_queue.savedBaseUrl);
       } catch (_) {}
+    } else if (_client.isConfigured) {
+      _queue.savedBaseUrl = _client.config.baseUrl;
     }
     if ((_queue.savedToken ?? '').isNotEmpty) {
       _client.setToken(_queue.savedToken);
     }
 
     final hasUrl = _client.isConfigured;
-    state = state.copyWith(
-      baseUrl: _client.config.baseUrl,
-      isAuthenticated: _client.hasToken,
+    _emitScopeStateFromQueue(
       reachabilityStatus: hasUrl
           ? BackendReachabilityStatus.checking
           : BackendReachabilityStatus.unconfigured,
-      userName: _queue.savedUserName,
-      userEmail: _queue.savedUserEmail,
-      pendingCount: _queue.pendingCount,
-      uploadedBatches: _queue.uploadedBatches,
-      uploadedSamples: _queue.uploadedSamples,
-      droppedBatches: _queue.droppedBatches,
-      droppedSamples: _queue.droppedSamples,
-      lastDropReason: _queue.lastDropReason,
-      lastSyncedAtIso: _queue.lastSyncedAtIso,
-      uploadIntervalSeconds: _queue.uploadIntervalSeconds,
     );
 
     _sub = _syncService.statusStream.listen((snap) {
@@ -248,10 +270,18 @@ class BackendSyncNotifier extends StateNotifier<BackendSyncState> {
             : state.healthMessage,
         isSyncing: snap.isSyncing,
         pendingCount: snap.pendingCount,
+        otherScopePendingCount: snap.otherScopePendingCount,
+        quarantinedCount: snap.quarantinedCount,
+        quarantinedSamples: snap.quarantinedSamples,
         uploadedBatches: snap.uploadedBatches,
         uploadedSamples: snap.uploadedSamples,
         droppedBatches: snap.droppedBatches,
         droppedSamples: snap.droppedSamples,
+        historicalUploadedBatches: snap.historicalUploadedBatches,
+        historicalUploadedSamples: snap.historicalUploadedSamples,
+        historicalDroppedBatches: snap.historicalDroppedBatches,
+        historicalDroppedSamples: snap.historicalDroppedSamples,
+        legacyBackupPath: snap.legacyBackupPath,
         lastDropReason: snap.lastDropReason,
         lastSyncedAtIso: snap.lastSyncedAtIso,
         lastError: snap.lastError,
@@ -307,21 +337,84 @@ class BackendSyncNotifier extends StateNotifier<BackendSyncState> {
     );
   }
 
+  void _emitScopeStateFromQueue({
+    BackendReachabilityStatus? reachabilityStatus,
+    bool? isBackendReachable,
+    bool clearError = false,
+    bool clearUser = false,
+    List<Map<String, dynamic>>? recentStoredBatches,
+    Map<String, dynamic>? telemetrySummary,
+  }) {
+    final origin = OfflineTelemetryQueue.normalizeOrigin(_client.config.baseUrl);
+    final uid = _queue.savedUserId;
+    final email = _queue.savedUserEmail;
+    final hasResolvedScope = origin.isNotEmpty && uid != null;
+    final activePending = hasResolvedScope
+        ? _queue.countPendingForScope(origin, uid, email: email)
+        : 0;
+    final otherScopePending =
+        hasResolvedScope ? _queue.countOtherScopePending(origin, uid, email: email) : _queue.pendingCount;
+
+    state = BackendSyncState(
+      baseUrl: _client.config.baseUrl,
+      isAuthenticated: _client.hasToken,
+      userName: clearUser ? null : _queue.savedUserName,
+      userEmail: clearUser ? null : _queue.savedUserEmail,
+      isBackendReachable: isBackendReachable ?? state.isBackendReachable,
+      reachabilityStatus: reachabilityStatus ?? state.reachabilityStatus,
+      healthMessage: state.healthMessage,
+      isSyncing: state.isSyncing,
+      pendingCount: activePending,
+      otherScopePendingCount: otherScopePending,
+      quarantinedCount: _queue.quarantinedCount,
+      quarantinedSamples: _queue.quarantinedSamples,
+      uploadedBatches: _queue.uploadedBatches,
+      uploadedSamples: _queue.uploadedSamples,
+      droppedBatches: _queue.droppedBatches,
+      droppedSamples: _queue.droppedSamples,
+      historicalUploadedBatches: _queue.historicalUploadedBatches,
+      historicalUploadedSamples: _queue.historicalUploadedSamples,
+      historicalDroppedBatches: _queue.historicalDroppedBatches,
+      historicalDroppedSamples: _queue.historicalDroppedSamples,
+      legacyBackupPath: _queue.legacyBackupFilePath,
+      lastDropReason: _queue.lastDropReason,
+      lastSyncedAtIso: _queue.lastSyncedAtIso,
+      lastError: clearError ? null : state.lastError,
+      uploadIntervalSeconds: _queue.uploadIntervalSeconds,
+      recentStoredBatches: recentStoredBatches ?? state.recentStoredBatches,
+      telemetrySummary: telemetrySummary ?? state.telemetrySummary,
+      latestDerivedEcg: state.latestDerivedEcg,
+      latestDerivedPpg: state.latestDerivedPpg,
+    );
+  }
+
   Future<bool> setBackendUrl(String rawUrl) async {
     _healthProbeSeq++;
+    final prevOrigin = OfflineTelemetryQueue.normalizeOrigin(_client.config.baseUrl);
     try {
       _client.setBaseUrl(rawUrl);
+      final nextOrigin = OfflineTelemetryQueue.normalizeOrigin(_client.config.baseUrl);
+      final serverSwitched = prevOrigin.isNotEmpty && nextOrigin != prevOrigin;
       _queue.savedBaseUrl = _client.config.baseUrl;
+      if (serverSwitched) {
+        _client.setToken(null);
+        _queue.savedToken = null;
+        _queue.savedUserId = null;
+        _queue.savedUserEmail = null;
+        _queue.savedUserName = null;
+      }
       await _queue.saveMeta();
       if (_disposed) return false;
       final hasUrl = _client.isConfigured;
-      state = state.copyWith(
-        baseUrl: _client.config.baseUrl,
+      _emitScopeStateFromQueue(
         clearError: true,
+        clearUser: serverSwitched,
         isBackendReachable: false,
         reachabilityStatus: hasUrl
             ? BackendReachabilityStatus.checking
             : BackendReachabilityStatus.unconfigured,
+        recentStoredBatches: serverSwitched ? const [] : null,
+        telemetrySummary: serverSwitched ? null : null,
       );
       return await checkHealth();
     } on ApiException catch (e) {
@@ -407,17 +500,17 @@ class BackendSyncNotifier extends StateNotifier<BackendSyncState> {
     _healthProbeSeq++;
     try {
       final res = await _client.login(email: email, password: password);
+      _queue.savedBaseUrl = _client.config.baseUrl;
       _queue.savedToken = res['token']?.toString();
       _queue.savedUserId = (res['user_id'] as num?)?.toInt();
       _queue.savedEmailOrEmpty(res['email']?.toString(), res['name']?.toString());
       await _queue.saveMeta();
-      state = state.copyWith(
-        isAuthenticated: true,
-        userName: res['name']?.toString(),
-        userEmail: res['email']?.toString(),
+      _emitScopeStateFromQueue(
         isBackendReachable: true,
         reachabilityStatus: BackendReachabilityStatus.connected,
         clearError: true,
+        recentStoredBatches: const [],
+        telemetrySummary: null,
       );
       await syncNow();
       return true;
@@ -441,17 +534,17 @@ class BackendSyncNotifier extends StateNotifier<BackendSyncState> {
     _healthProbeSeq++;
     try {
       final res = await _client.signup(email: email, name: name, password: password);
+      _queue.savedBaseUrl = _client.config.baseUrl;
       _queue.savedToken = res['token']?.toString();
       _queue.savedUserId = (res['user_id'] as num?)?.toInt();
       _queue.savedEmailOrEmpty(res['email']?.toString(), res['name']?.toString());
       await _queue.saveMeta();
-      state = state.copyWith(
-        isAuthenticated: true,
-        userName: res['name']?.toString(),
-        userEmail: res['email']?.toString(),
+      _emitScopeStateFromQueue(
         isBackendReachable: true,
         reachabilityStatus: BackendReachabilityStatus.connected,
         clearError: true,
+        recentStoredBatches: const [],
+        telemetrySummary: null,
       );
       await syncNow();
       return true;
@@ -474,9 +567,9 @@ class BackendSyncNotifier extends StateNotifier<BackendSyncState> {
     _queue.savedUserEmail = null;
     _queue.savedUserName = null;
     await _queue.saveMeta();
-    state = state.copyWith(
-      isAuthenticated: false,
+    _emitScopeStateFromQueue(
       clearUser: true,
+      clearError: true,
       reachabilityStatus: _client.isConfigured
           ? (state.isBackendReachable
               ? BackendReachabilityStatus.authRequired

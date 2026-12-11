@@ -222,21 +222,66 @@ class TelemetryBatchPayload {
   }
 }
 
+/// Per-(serverOrigin, userId) telemetry upload & drop counters so historical local
+/// tests never bleed into cloud staging or other user/server diagnostics.
+class ScopedUploadStats {
+  int uploadedBatches;
+  int uploadedSamples;
+  int droppedBatches;
+  int droppedSamples;
+  String? lastDropReason;
+  String? lastSyncedAtIso;
+
+  ScopedUploadStats({
+    this.uploadedBatches = 0,
+    this.uploadedSamples = 0,
+    this.droppedBatches = 0,
+    this.droppedSamples = 0,
+    this.lastDropReason,
+    this.lastSyncedAtIso,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'uploadedBatches': uploadedBatches,
+        'uploadedSamples': uploadedSamples,
+        'droppedBatches': droppedBatches,
+        'droppedSamples': droppedSamples,
+        if (lastDropReason != null) 'lastDropReason': lastDropReason,
+        if (lastSyncedAtIso != null) 'lastSyncedAtIso': lastSyncedAtIso,
+      };
+
+  factory ScopedUploadStats.fromJson(Map<String, dynamic> raw) => ScopedUploadStats(
+        uploadedBatches: (raw['uploadedBatches'] as num?)?.toInt() ?? 0,
+        uploadedSamples: (raw['uploadedSamples'] as num?)?.toInt() ?? 0,
+        droppedBatches: (raw['droppedBatches'] as num?)?.toInt() ?? 0,
+        droppedSamples: (raw['droppedSamples'] as num?)?.toInt() ?? 0,
+        lastDropReason: raw['lastDropReason']?.toString(),
+        lastSyncedAtIso: raw['lastSyncedAtIso']?.toString(),
+      );
+}
+
 /// Persistent FIFO queue backed by atomic JSON file writes in Android internal
-/// files directory (or injected test directory).
+/// files directory (or injected test directory), with isolated legacy quarantine,
+/// lossless backup export, and per-(server, user) upload counters.
 class OfflineTelemetryQueue {
   static const _storageChannel = MethodChannel('com.example.mobile_flutter/storage');
+  static const int currentMetaSchemaVersion = 2;
 
   final int maxQueueBatches;
   final Directory? overrideDir;
 
   final List<TelemetryBatchPayload> _pending = [];
-  int uploadedBatches = 0;
-  int uploadedSamples = 0;
-  int droppedBatches = 0;
-  int droppedSamples = 0;
-  String? lastDropReason;
-  String? lastSyncedAtIso;
+  final List<TelemetryBatchPayload> _quarantined = [];
+  final Map<String, ScopedUploadStats> _scopedStats = {};
+
+  int metaSchemaVersion = currentMetaSchemaVersion;
+  int historicalUploadedBatches = 0;
+  int historicalUploadedSamples = 0;
+  int historicalDroppedBatches = 0;
+  int historicalDroppedSamples = 0;
+  String? historicalLastSyncedAtIso;
+  String? legacyBackupFilePath;
+
   String savedBaseUrl = '';
   String? savedToken;
   int? savedUserId;
@@ -248,12 +293,99 @@ class OfflineTelemetryQueue {
   bool _loaded = false;
 
   OfflineTelemetryQueue({
-    this.maxQueueBatches = 360, // ~30 min @ 5s/batch
+    this.maxQueueBatches = 360, // ~30 min @ 5s/batch per active scope
     this.overrideDir,
   });
 
+  static String normalizeOrigin(String? rawUrl) {
+    final clean = (rawUrl ?? '').trim();
+    if (clean.isEmpty) return '';
+    try {
+      final uri = Uri.parse(clean);
+      if (uri.hasScheme && uri.host.isNotEmpty) {
+        final portPart = uri.hasPort ? ':${uri.port}' : '';
+        return '${uri.scheme.toLowerCase()}://${uri.host.toLowerCase()}$portPart';
+      }
+    } catch (_) {}
+    return clean.replaceAll(RegExp(r'/+$'), '').toLowerCase();
+  }
+
+  static String scopeKey(String? origin, int? userId) {
+    final norm = normalizeOrigin(origin);
+    return '$norm|${userId?.toString() ?? 'anon'}';
+  }
+
+  static bool isUnattributedBatch(TelemetryBatchPayload batch) {
+    return normalizeOrigin(batch.ownerBackendUrl).isEmpty || batch.ownerUserId == null;
+  }
+
+  String get currentScopeKey => scopeKey(savedBaseUrl, savedUserId);
+
+  ScopedUploadStats _statsForKey(String key) =>
+      _scopedStats.putIfAbsent(key, () => ScopedUploadStats());
+
+  ScopedUploadStats get _currentStats => _scopedStats[currentScopeKey] ?? ScopedUploadStats();
+
+  int get uploadedBatches => _currentStats.uploadedBatches;
+  int get uploadedSamples => _currentStats.uploadedSamples;
+  int get droppedBatches => _currentStats.droppedBatches;
+  int get droppedSamples => _currentStats.droppedSamples;
+  String? get lastDropReason => _currentStats.lastDropReason;
+  String? get lastSyncedAtIso => _currentStats.lastSyncedAtIso;
+
   List<TelemetryBatchPayload> get pendingBatches => List.unmodifiable(_pending);
+  List<TelemetryBatchPayload> get quarantinedBatches => List.unmodifiable(_quarantined);
   int get pendingCount => _pending.length;
+  int get quarantinedCount => _quarantined.length;
+  int get quarantinedSamples => _quarantined.fold<int>(0, (sum, b) => sum + b.sampleCount);
+  bool get hasUnattributedPending => _pending.any(isUnattributedBatch);
+
+  int countPendingForScope(String origin, int? userId, {String? email}) {
+    final normOrigin = normalizeOrigin(origin);
+    final normEmail = (email ?? '').trim().toLowerCase();
+    return _pending
+        .where((b) => _matchesScope(b, origin: normOrigin, userId: userId, email: normEmail))
+        .length;
+  }
+
+  int countOtherScopePending(String origin, int? userId, {String? email}) {
+    final normOrigin = normalizeOrigin(origin);
+    final normEmail = (email ?? '').trim().toLowerCase();
+    return _pending
+        .where((b) =>
+            !isUnattributedBatch(b) &&
+            !_matchesScope(b, origin: normOrigin, userId: userId, email: normEmail))
+        .length;
+  }
+
+  static bool _matchesScope(
+    TelemetryBatchPayload batch, {
+    required String origin,
+    required int? userId,
+    String email = '',
+  }) {
+    if (origin.isEmpty || userId == null) return false;
+    final bOrigin = normalizeOrigin(batch.ownerBackendUrl);
+    if (bOrigin != origin || batch.ownerUserId != userId) return false;
+    final bEmail = (batch.ownerUserEmail ?? '').trim().toLowerCase();
+    if (email.isNotEmpty && bEmail.isNotEmpty && bEmail != email) return false;
+    return true;
+  }
+
+  TelemetryBatchPayload? peekNextForScope({
+    required String origin,
+    required int? userId,
+    String? email,
+  }) {
+    final normOrigin = normalizeOrigin(origin);
+    final normEmail = (email ?? '').trim().toLowerCase();
+    for (final b in _pending) {
+      if (_matchesScope(b, origin: normOrigin, userId: userId, email: normEmail)) {
+        return b;
+      }
+    }
+    return null;
+  }
 
   Future<Directory> _getDir() async {
     if (_resolvedDir != null) return _resolvedDir!;
@@ -286,6 +418,16 @@ class OfflineTelemetryQueue {
     return File('${dir.path}/telemetry_queue_v1.json');
   }
 
+  Future<File> _quarantineFile() async {
+    final dir = await _getDir();
+    return File('${dir.path}/quarantined_legacy_queue_v1.json');
+  }
+
+  Future<File> _legacyBackupFile() async {
+    final dir = await _getDir();
+    return File('${dir.path}/legacy_telemetry_backup_v1.json');
+  }
+
   Future<File> _metaFile() async {
     final dir = await _getDir();
     return File('${dir.path}/sync_meta_v1.json');
@@ -295,23 +437,86 @@ class OfflineTelemetryQueue {
     if (_loaded) return;
     _loaded = true;
 
+    bool hasPriorAppMeta = false;
+    bool migratedFromV1 = false;
+
     try {
       final mf = await _metaFile();
       if (await mf.exists()) {
         final raw = jsonDecode(await mf.readAsString());
         if (raw is Map<String, dynamic>) {
+          final loadedVer = (raw['metaSchemaVersion'] as num?)?.toInt() ?? 1;
           savedBaseUrl = (raw['baseUrl'] ?? '').toString();
           savedToken = raw['token']?.toString();
           savedUserId = (raw['userId'] as num?)?.toInt();
           savedUserEmail = raw['userEmail']?.toString();
           savedUserName = raw['userName']?.toString();
-          uploadedBatches = (raw['uploadedBatches'] as num?)?.toInt() ?? 0;
-          uploadedSamples = (raw['uploadedSamples'] as num?)?.toInt() ?? 0;
-          droppedBatches = (raw['droppedBatches'] as num?)?.toInt() ?? 0;
-          droppedSamples = (raw['droppedSamples'] as num?)?.toInt() ?? 0;
-          lastDropReason = raw['lastDropReason']?.toString();
-          lastSyncedAtIso = raw['lastSyncedAtIso']?.toString();
           uploadIntervalSeconds = (raw['uploadIntervalSeconds'] as num?)?.toInt() ?? 5;
+          legacyBackupFilePath = raw['legacyBackupFilePath']?.toString();
+
+          final rawScopes = raw['scopedStats'];
+          if (rawScopes is Map) {
+            for (final entry in rawScopes.entries) {
+              if (entry.value is Map) {
+                _scopedStats[entry.key.toString()] =
+                    ScopedUploadStats.fromJson(Map<String, dynamic>.from(entry.value as Map));
+              }
+            }
+          }
+
+          if (loadedVer < currentMetaSchemaVersion) {
+            migratedFromV1 = true;
+            historicalUploadedBatches = (raw['uploadedBatches'] as num?)?.toInt() ?? 0;
+            historicalUploadedSamples = (raw['uploadedSamples'] as num?)?.toInt() ?? 0;
+            historicalDroppedBatches = (raw['droppedBatches'] as num?)?.toInt() ?? 0;
+            historicalDroppedSamples = (raw['droppedSamples'] as num?)?.toInt() ?? 0;
+            historicalLastSyncedAtIso = raw['lastSyncedAtIso']?.toString();
+
+            // Preserve anonymous unscoped test totals ONLY when no server/user was configured yet
+            if (savedBaseUrl.isEmpty &&
+                savedUserId == null &&
+                (historicalUploadedBatches > 0 || historicalDroppedBatches > 0)) {
+              _scopedStats[scopeKey('', null)] = ScopedUploadStats(
+                uploadedBatches: historicalUploadedBatches,
+                uploadedSamples: historicalUploadedSamples,
+                droppedBatches: historicalDroppedBatches,
+                droppedSamples: historicalDroppedSamples,
+                lastDropReason: raw['lastDropReason']?.toString(),
+                lastSyncedAtIso: historicalLastSyncedAtIso,
+              );
+              historicalUploadedBatches = 0;
+              historicalUploadedSamples = 0;
+              historicalDroppedBatches = 0;
+              historicalDroppedSamples = 0;
+              historicalLastSyncedAtIso = null;
+            }
+            hasPriorAppMeta = savedBaseUrl.isNotEmpty ||
+                savedUserId != null ||
+                historicalUploadedBatches > 0 ||
+                historicalDroppedBatches > 0;
+          } else {
+            historicalUploadedBatches = (raw['historicalUploadedBatches'] as num?)?.toInt() ?? 0;
+            historicalUploadedSamples = (raw['historicalUploadedSamples'] as num?)?.toInt() ?? 0;
+            historicalDroppedBatches = (raw['historicalDroppedBatches'] as num?)?.toInt() ?? 0;
+            historicalDroppedSamples = (raw['historicalDroppedSamples'] as num?)?.toInt() ?? 0;
+            historicalLastSyncedAtIso = raw['historicalLastSyncedAtIso']?.toString();
+            hasPriorAppMeta = savedBaseUrl.isNotEmpty || savedUserId != null;
+          }
+        }
+      }
+    } catch (_) {}
+
+    try {
+      final qtf = await _quarantineFile();
+      if (await qtf.exists()) {
+        final raw = jsonDecode(await qtf.readAsString());
+        if (raw is List) {
+          _quarantined.clear();
+          for (final item in raw) {
+            if (item is Map<String, dynamic>) {
+              _quarantined.add(TelemetryBatchPayload.fromStorageJson(item));
+            }
+          }
         }
       }
     } catch (_) {}
@@ -330,6 +535,78 @@ class OfflineTelemetryQueue {
         }
       }
     } catch (_) {}
+
+    if (hasPriorAppMeta && hasUnattributedPending) {
+      await quarantineUnattributedBatches();
+    } else if (migratedFromV1) {
+      await saveMeta();
+    }
+  }
+
+  /// Losslessly exports any unattributed batches to `legacy_telemetry_backup_v1.json`,
+  /// moves them into `quarantined_legacy_queue_v1.json`, and removes them from
+  /// the active upload queue so they never block cloud sync or trigger eviction.
+  Future<int> quarantineUnattributedBatches() async {
+    await load();
+    final legacyItems = _pending.where(isUnattributedBatch).toList();
+    if (legacyItems.isEmpty) return 0;
+
+    final seenIds = _quarantined.map((b) => b.batchId).toSet();
+    final seenSeqs = _quarantined.map((b) => '${b.sessionId}|${b.sequenceNumber}').toSet();
+    for (final b in legacyItems) {
+      final seqKey = '${b.sessionId}|${b.sequenceNumber}';
+      if (!seenIds.contains(b.batchId) && !seenSeqs.contains(seqKey)) {
+        _quarantined.add(b);
+        seenIds.add(b.batchId);
+        seenSeqs.add(seqKey);
+      }
+    }
+    _pending.removeWhere(isUnattributedBatch);
+
+    await exportQuarantinedLegacyBackup();
+    await _saveQuarantine();
+    await _saveQueue();
+    await saveMeta();
+    return legacyItems.length;
+  }
+
+  /// Exports a durable, non-destructive JSON backup of all quarantined batches
+  /// and historical upload/drop counters without overwriting earlier backup items.
+  Future<File> exportQuarantinedLegacyBackup() async {
+    await load();
+    final bf = await _legacyBackupFile();
+    final existingById = <String, Map<String, dynamic>>{};
+    if (await bf.exists()) {
+      try {
+        final raw = jsonDecode(await bf.readAsString());
+        if (raw is Map<String, dynamic> && raw['batches'] is List) {
+          for (final item in raw['batches'] as List) {
+            if (item is Map && item['batchId'] != null) {
+              existingById[item['batchId'].toString()] = Map<String, dynamic>.from(item);
+            }
+          }
+        }
+      } catch (_) {}
+    }
+    for (final b in _quarantined) {
+      existingById[b.batchId] = b.toStorageJson();
+    }
+    final payload = {
+      'backupSchemaVersion': 1,
+      'exportedAtIso': DateTime.now().toUtc().toIso8601String(),
+      'quarantinedCount': existingById.length,
+      'historicalCounters': {
+        'uploadedBatches': historicalUploadedBatches,
+        'uploadedSamples': historicalUploadedSamples,
+        'droppedBatches': historicalDroppedBatches,
+        'droppedSamples': historicalDroppedSamples,
+        'lastSyncedAtIso': historicalLastSyncedAtIso,
+      },
+      'batches': existingById.values.toList(),
+    };
+    await _atomicWrite(bf, jsonEncode(payload));
+    legacyBackupFilePath = bf.path;
+    return bf;
   }
 
   Future<void> _atomicWrite(File target, String content) async {
@@ -346,18 +623,20 @@ class OfflineTelemetryQueue {
     await _atomicWrite(
       mf,
       jsonEncode({
+        'metaSchemaVersion': currentMetaSchemaVersion,
         'baseUrl': savedBaseUrl,
         'token': savedToken,
         'userId': savedUserId,
         'userEmail': savedUserEmail,
         'userName': savedUserName,
-        'uploadedBatches': uploadedBatches,
-        'uploadedSamples': uploadedSamples,
-        'droppedBatches': droppedBatches,
-        'droppedSamples': droppedSamples,
-        'lastDropReason': lastDropReason,
-        'lastSyncedAtIso': lastSyncedAtIso,
         'uploadIntervalSeconds': uploadIntervalSeconds,
+        'legacyBackupFilePath': legacyBackupFilePath,
+        'historicalUploadedBatches': historicalUploadedBatches,
+        'historicalUploadedSamples': historicalUploadedSamples,
+        'historicalDroppedBatches': historicalDroppedBatches,
+        'historicalDroppedSamples': historicalDroppedSamples,
+        'historicalLastSyncedAtIso': historicalLastSyncedAtIso,
+        'scopedStats': _scopedStats.map((k, v) => MapEntry(k, v.toJson())),
       }),
     );
   }
@@ -368,28 +647,62 @@ class OfflineTelemetryQueue {
     await _atomicWrite(qf, serialized);
   }
 
-  /// Adds a batch to the persistent queue, deduplicating by batchId or
-  /// (sessionId, sequenceNumber), and evicting oldest batches explicitly if full.
-  Future<bool> enqueue(TelemetryBatchPayload batch) async {
+  Future<void> _saveQuarantine() async {
+    final qtf = await _quarantineFile();
+    final serialized = jsonEncode(_quarantined.map((b) => b.toStorageJson()).toList());
+    await _atomicWrite(qtf, serialized);
+  }
+
+  /// Adds a batch to the persistent queue (or quarantines unattributed batches if
+  /// [quarantineIfUnattributed] is true), deduplicating by batchId or
+  /// (sessionId, sequenceNumber) and isolating FIFO capacity per (server, user) scope.
+  Future<bool> enqueue(
+    TelemetryBatchPayload batch, {
+    bool quarantineIfUnattributed = false,
+  }) async {
     await load();
-    final isDup = _pending.any(
+    final isDupPending = _pending.any(
+      (b) =>
+          b.batchId == batch.batchId ||
+          (b.sessionId == batch.sessionId &&
+              b.sequenceNumber == batch.sequenceNumber &&
+              scopeKey(b.ownerBackendUrl, b.ownerUserId) ==
+                  scopeKey(batch.ownerBackendUrl, batch.ownerUserId)),
+    );
+    final isDupQuarantined = _quarantined.any(
       (b) =>
           b.batchId == batch.batchId ||
           (b.sessionId == batch.sessionId && b.sequenceNumber == batch.sequenceNumber),
     );
-    if (isDup) return false;
+    if (isDupPending || isDupQuarantined) return false;
 
-    while (_pending.length >= maxQueueBatches) {
-      final evicted = _pending.removeAt(0);
-      droppedBatches += 1;
-      droppedSamples += evicted.sampleCount;
-      lastDropReason =
+    if (quarantineIfUnattributed && isUnattributedBatch(batch)) {
+      _quarantined.add(batch);
+      await exportQuarantinedLegacyBackup();
+      await _saveQuarantine();
+      await saveMeta();
+      return true;
+    }
+
+    final batchScope = scopeKey(batch.ownerBackendUrl, batch.ownerUserId);
+    final stats = _statsForKey(batchScope);
+    bool dropped = false;
+    while (_pending.where((b) => scopeKey(b.ownerBackendUrl, b.ownerUserId) == batchScope).length >=
+        maxQueueBatches) {
+      final evictIdx =
+          _pending.indexWhere((b) => scopeKey(b.ownerBackendUrl, b.ownerUserId) == batchScope);
+      if (evictIdx < 0) break;
+      final evicted = _pending.removeAt(evictIdx);
+      stats.droppedBatches += 1;
+      stats.droppedSamples += evicted.sampleCount;
+      stats.lastDropReason =
           'Local queue capacity ($maxQueueBatches batches) exceeded; evicted batch #${evicted.sequenceNumber}.';
+      dropped = true;
     }
 
     _pending.add(batch);
     await _saveQueue();
-    if (droppedBatches > 0) {
+    if (dropped) {
       await saveMeta();
     }
     return true;
@@ -402,9 +715,11 @@ class OfflineTelemetryQueue {
     final idx = _pending.indexWhere((b) => b.batchId == batchId);
     if (idx < 0) return;
     final removed = _pending.removeAt(idx);
-    uploadedBatches += 1;
-    uploadedSamples += removed.sampleCount;
-    lastSyncedAtIso = DateTime.now().toUtc().toIso8601String();
+    final batchScope = scopeKey(removed.ownerBackendUrl, removed.ownerUserId);
+    final stats = _statsForKey(batchScope);
+    stats.uploadedBatches += 1;
+    stats.uploadedSamples += removed.sampleCount;
+    stats.lastSyncedAtIso = DateTime.now().toUtc().toIso8601String();
     await _saveQueue();
     await saveMeta();
   }
