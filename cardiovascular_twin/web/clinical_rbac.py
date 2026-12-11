@@ -1051,6 +1051,7 @@ def build_clinical_rbac_router(
         offset: int = 0,
         category: Optional[str] = None,
         factor_class: Optional[str] = None,
+        scope: Optional[str] = None,
         authorization: Optional[str] = Header(None),
     ):
         from telemetry.twin_catalog import get_paginated_factor_provenance
@@ -1079,6 +1080,7 @@ def build_clinical_rbac_router(
             offset=offset,
             category=category,
             factor_class=factor_class,
+            scope=scope,
         )
         return {"ok": True, "patient_id": patient_id, **result}
 

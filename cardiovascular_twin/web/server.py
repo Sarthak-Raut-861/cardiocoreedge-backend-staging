@@ -2257,6 +2257,7 @@ def get_patient_twin_factors(
     offset: int = 0,
     category: Optional[str] = None,
     factor_class: Optional[str] = None,
+    scope: Optional[str] = None,
     authorization: Optional[str] = Header(None),
 ):
     """Retrieve paginated 72-factor registry & live provenance for the authenticated patient."""
@@ -2277,6 +2278,7 @@ def get_patient_twin_factors(
         offset=offset,
         category=category,
         factor_class=factor_class,
+        scope=scope,
     )
     return {"ok": True, "user_id": user["id"], **result}
 

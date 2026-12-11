@@ -34,6 +34,28 @@ HARDWARE_SAFETY_GATES: Dict[str, Any] = {
     "usb_bench_caution": "USB-powered bench prototype only; human electrode attachment requires electrical isolation verification (Phase G).",
 }
 
+# Active current-scope factors (40): Profile & derived (F48-F67 = 20), Cuff/Lab BP (F16-F19 = 4),
+# AD8232 ECG/HR/HRV (F21, F22, F24, F31 = 4), Heart-rate/PPG/SpO2 sensor (F9-F15, F26-F29, F70 = 12).
+# Remaining 32 IDs (NIR F1-F8, GSR/BioZ F36-F38, deferred clinical/activity/sleep/vascular, retired F34-F35)
+# remain in FACTOR_IDS for schema/model compatibility and are tagged scope_tier="future_scope".
+CURRENT_SCOPE_FACTOR_IDS: Tuple[str, ...] = (
+    # Optical PPG / Heart Rate / SpO2 Sensor (Phase F / MAX30102 scope)
+    "F9", "F10", "F11", "F12", "F13", "F14", "F15",
+    # Cuff / Clinical Blood Pressure
+    "F16", "F17", "F18", "F19",
+    # AD8232 ECG / HR / HRV (Phase E scope)
+    "F21", "F22", "F24", "F31",
+    # SpO2 Metrics & Perfusion Index
+    "F26", "F27", "F28", "F29", "F70",
+    # Demographics, Medical History, Diet & Smoking Profile (F48-F67)
+    "F48", "F49", "F50", "F51", "F52", "F53", "F54", "F55", "F56", "F57",
+    "F58", "F59", "F60", "F61", "F62", "F63", "F64", "F65", "F66", "F67",
+)
+CURRENT_SCOPE_FACTOR_SET = frozenset(CURRENT_SCOPE_FACTOR_IDS)
+FUTURE_SCOPE_FACTOR_IDS: Tuple[str, ...] = tuple(
+    fid for fid in FACTOR_IDS if fid not in CURRENT_SCOPE_FACTOR_SET
+)
+
 FREQ_MAP: Dict[str, float] = {
     "never": 0.0,
     "rarely": 0.25,
@@ -361,6 +383,8 @@ def build_patient_factor_provenance_list(
     reported_ids: List[str] = []
     derived_ids: List[str] = []
     unavailable_ids: List[str] = []
+    current_scope_available_count = 0
+    current_scope_unavailable_count = 0
 
     for fid in FACTOR_IDS:
         spec = FACTORS[fid]
@@ -498,6 +522,13 @@ def build_patient_factor_provenance_list(
             unavailable_ids.append(fid)
 
         class_counts[factor_class] = class_counts.get(factor_class, 0) + 1
+        scope_tier = "current_scope" if fid in CURRENT_SCOPE_FACTOR_SET else "future_scope"
+        if scope_tier == "current_scope":
+            if avail_status in ("AVAILABLE", "GATED_HARDWARE_SAFETY", "GATED_UNCALIBRATED") and raw_val is not None:
+                current_scope_available_count += 1
+            elif spec.active:
+                current_scope_unavailable_count += 1
+
         weight_summary = {
             b: {"weight": w, "direction": "risk-increasing" if d > 0 else "protective"}
             for b, (w, d) in spec.weights.items()
@@ -508,6 +539,7 @@ def build_patient_factor_provenance_list(
             "name": spec.name,
             "category": spec.category,
             "active": spec.active,
+            "scope_tier": scope_tier,
             "source_spec": spec.source,
             "physiological_meaning": phys_meaning,
             "required_input": req_input,
@@ -539,6 +571,10 @@ def build_patient_factor_provenance_list(
         "active_factors": len(ACTIVE_FACTOR_IDS),
         "retired_factors": len(RETIRED_FACTOR_IDS),
         "retired_ids": list(RETIRED_FACTOR_IDS),
+        "current_scope_count": len(CURRENT_SCOPE_FACTOR_IDS),
+        "future_scope_count": len(FUTURE_SCOPE_FACTOR_IDS),
+        "current_scope_available_count": current_scope_available_count,
+        "current_scope_unavailable_count": current_scope_unavailable_count,
         "live_wearable_count": len(measured_ids),
         "live_wearable_ids": measured_ids,
         "lab_reported_count": len(lab_reported_ids),
@@ -843,6 +879,7 @@ def get_paginated_factor_provenance(
     offset: int = 0,
     category: Optional[str] = None,
     factor_class: Optional[str] = None,
+    scope: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Shared bounded-pagination helper for patient and consented-doctor factor provenance."""
     from .lab_biomarkers import get_latest_lab_panel
@@ -885,6 +922,12 @@ def get_paginated_factor_provenance(
     if factor_class:
         cls_clean = factor_class.strip().lower()
         filtered = [f for f in filtered if str(f["factor_class"]).lower() == cls_clean]
+    if scope:
+        scope_clean = scope.strip().lower()
+        if scope_clean in ("current", "current_scope"):
+            filtered = [f for f in filtered if f.get("scope_tier") == "current_scope"]
+        elif scope_clean in ("future", "future_scope"):
+            filtered = [f for f in filtered if f.get("scope_tier") == "future_scope"]
 
     page_items = filtered[safe_offset : safe_offset + safe_limit]
     return {
@@ -892,6 +935,10 @@ def get_paginated_factor_provenance(
         "active_factors": full["active_factors"],
         "retired_factors": full["retired_factors"],
         "retired_ids": full["retired_ids"],
+        "current_scope_count": full["current_scope_count"],
+        "future_scope_count": full["future_scope_count"],
+        "current_scope_available_count": full["current_scope_available_count"],
+        "current_scope_unavailable_count": full["current_scope_unavailable_count"],
         "classification_counts": full["classification_counts"],
         "weight_audit": full["weight_audit"],
         "count": len(page_items),

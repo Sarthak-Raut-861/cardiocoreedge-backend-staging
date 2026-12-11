@@ -349,3 +349,52 @@ def test_patient_doctor_parity_consent_scoping_revocation_and_idor(isolated_db):
     assert st == 200
     st, _ = _req("GET", f"/api/doctor/patients/{pat_a_id}/twin/intelligence", token=tok_d)
     assert st == 403
+
+
+def test_factor_scope_tier_separation_and_api_filtering(isolated_db):
+    """Active current-scope factors (Profile + BP + ECG/HR/HRV + PPG/SpO2 = 40) vs future_scope (32)."""
+    from telemetry.twin_catalog import CURRENT_SCOPE_FACTOR_IDS, FUTURE_SCOPE_FACTOR_IDS, build_patient_factor_provenance_list
+
+    assert len(CURRENT_SCOPE_FACTOR_IDS) == 40
+    assert len(FUTURE_SCOPE_FACTOR_IDS) == 32
+
+    prov = build_patient_factor_provenance_list(
+        user_id=1,
+        profile_data={"age": 35, "sex": "female", "height_cm": 165.0, "weight_kg": 60.0},
+        profile_updated_at=time.time(),
+        channels={},
+        latest_telemetry_ts=None,
+    )
+    assert prov["current_scope_count"] == 40
+    assert prov["future_scope_count"] == 32
+    by_id = {f["fid"]: f for f in prov["factors"]}
+
+    # Heart rate, ECG/HRV, PPG/SpO2, Cuff BP, and Profile factors are in current_scope
+    for fid in ("F9", "F15", "F16", "F19", "F21", "F22", "F24", "F26", "F29", "F31", "F48", "F67", "F70"):
+        assert by_id[fid]["scope_tier"] == "current_scope"
+
+    # Absent sensors (NIR, GSR, BioZ), unbuilt composites, and retired F34/F35 are in future_scope
+    for fid in ("F1", "F8", "F20", "F23", "F25", "F30", "F32", "F34", "F35", "F36", "F38", "F39", "F43", "F46", "F68", "F72"):
+        assert by_id[fid]["scope_tier"] == "future_scope"
+
+    st, reg = _req("POST", "/api/auth/signup", {"email": "scope_pat@example.com", "name": "Scope Patient", "password": "StrongPass!9876"})
+    assert st == 200
+    tok = reg["token"]
+
+    st, d_all = _req("GET", "/api/twin/factors", token=tok, query="limit=72")
+    assert st == 200
+    assert d_all["total"] == 72
+    assert d_all["current_scope_count"] == 40
+    assert d_all["future_scope_count"] == 32
+
+    st, d_cur = _req("GET", "/api/twin/factors", token=tok, query="limit=72&scope=current_scope")
+    assert st == 200
+    assert d_cur["total"] == 40
+    assert d_cur["count"] == 40
+    assert all(f["scope_tier"] == "current_scope" for f in d_cur["factors"])
+
+    st, d_fut = _req("GET", "/api/twin/factors", token=tok, query="limit=72&scope=future_scope")
+    assert st == 200
+    assert d_fut["total"] == 32
+    assert d_fut["count"] == 32
+    assert all(f["scope_tier"] == "future_scope" for f in d_fut["factors"])
