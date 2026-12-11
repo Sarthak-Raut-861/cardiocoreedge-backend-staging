@@ -1591,6 +1591,8 @@ def list_my_sessions(
                        SUM(CASE WHEN COALESCE(is_lead_off, 0) = 1 THEN 1 ELSE 0 END) AS lead_off_batches,
                        SUM(CASE WHEN COALESCE(is_saturated, 0) = 1 THEN 1 ELSE 0 END) AS saturated_batches,
                        SUM(CASE WHEN signal_quality = 'POOR' THEN 1 ELSE 0 END) AS poor_batches,
+                       SUM(CASE WHEN end_timestamp > start_timestamp THEN (end_timestamp - start_timestamp) ELSE 0.0 END) AS active_duration_s,
+                       SUM(COALESCE(packet_count, 0)) AS total_packets,
                        MAX(CASE WHEN COALESCE(sample_count, 0) > 0 THEN 1 ELSE 0 END) AS has_ecg,
                        MAX(CASE WHEN motion_ax_mg IS NOT NULL OR accel_magnitude_mg IS NOT NULL OR motion_index IS NOT NULL THEN 1 ELSE 0 END) AS has_motion
                 FROM telemetry_batches
@@ -1609,6 +1611,8 @@ def list_my_sessions(
                     "lead_off_batches": int(qr["lead_off_batches"] or 0),
                     "saturated_batches": int(qr["saturated_batches"] or 0),
                     "poor_batches": int(qr["poor_batches"] or 0),
+                    "active_duration_s": round(float(qr["active_duration_s"] or 0.0), 3),
+                    "total_packets": int(qr["total_packets"] or 0),
                     "available_sensors": sensors,
                 }
 
@@ -1626,8 +1630,17 @@ def list_my_sessions(
             d["lead_off_batches"] = q_info.get("lead_off_batches", 0)
             d["saturated_batches"] = q_info.get("saturated_batches", 0)
             d["poor_batches"] = q_info.get("poor_batches", 0)
+            d["active_duration_s"] = q_info.get("active_duration_s")
+            d["total_packets"] = q_info.get("total_packets", 0)
             d["available_sensors"] = q_info.get("available_sensors", [])
             enrich_session_row_provenance(conn_enr, user["id"], d)
+            eff_samples = int(d.get("total_samples") or 0)
+            act_dur = float(d.get("active_duration_s") or 0.0)
+            wall_dur = float(d.get("duration_s") or 0.0)
+            denom = act_dur if act_dur > 0 else wall_dur
+            d["effective_sample_rate_hz"] = (
+                round(eff_samples / denom, 2) if (denom > 0 and eff_samples > 0) else None
+            )
             sessions_out.append(d)
 
     return {

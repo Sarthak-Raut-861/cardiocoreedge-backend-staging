@@ -398,3 +398,55 @@ def test_factor_scope_tier_separation_and_api_filtering(isolated_db):
     assert d_fut["total"] == 32
     assert d_fut["count"] == 32
     assert all(f["scope_tier"] == "future_scope" for f in d_fut["factors"])
+
+
+def test_session_contracts_effective_hz_sqi_and_lead_off_safety_gate(isolated_db):
+    """Canonical session & ECG analysis contracts expose total_batches, active_duration_s, effective_hz, and sqi.sqi."""
+    st, reg = _req("POST", "/api/auth/signup", {"email": "ecg_contract@example.com", "name": "Contract Pat", "password": "StrongPass!9876"})
+    assert st == 200
+    tok = reg["token"]
+
+    # Upload two 5s bench lead-off batches with 625 samples each (25 pkts * 25 samples = 125.0 Hz actual)
+    for idx, (t0, t1) in enumerate(((1000.0, 1005.0), (1005.0, 1010.0)), start=1):
+        st, _ = _req(
+            "POST",
+            "/api/telemetry/batch",
+            {
+                "schemaVersion": "1.1.0",
+                "batchId": f"contract-sess_seq_{idx}",
+                "deviceId": "10:00:3B:CB:E0:12",
+                "sessionId": "contract-sess",
+                "sequenceNumber": idx,
+                "startTimestamp": t0,
+                "endTimestamp": t1,
+                "mobileReceivedTimestamp": t1 + 0.05,
+                "signalQuality": "POOR",
+                "ecgSamples": [2047.0] * 625,
+                "ecgUnit": "adc_counts",
+                "sampleCount": 625,
+                "packetCount": 25,
+                "isLeadOff": True,
+                "isSaturated": True,
+                "sensorAvailability": {"ecg": True, "motion": True},
+                "ecgSequenceNumbers": list(range((idx - 1) * 25, idx * 25)),
+                "ecgSequenceGaps": 0,
+                "motion": {"motionIndex": 0.005, "axMg": 10, "ayMg": -20, "azMg": 1000, "accelMagnitudeMg": 1000, "unit": "mg"},
+            },
+            token=tok,
+        )
+        assert st == 200
+
+    st, sess_res = _req("GET", "/api/telemetry/sessions", token=tok, query="limit=10&offset=0")
+    assert st == 200 and len(sess_res["sessions"]) == 1
+    s = sess_res["sessions"][0]
+    assert s["total_batches"] == 2
+    assert s["total_packets"] == 50
+    assert s["active_duration_s"] == pytest.approx(10.0, abs=0.01)
+    assert s["effective_sample_rate_hz"] == pytest.approx(125.0, abs=0.1)
+
+    st, ea = _req("GET", "/api/telemetry/session/contract-sess/ecg-analysis", token=tok, query="persist=false&max_points=1500")
+    assert st == 200
+    assert ea["sample_count"] == 1250
+    assert ea["sqi"]["sqi"] == "POOR"
+    assert ea["heart_rate"]["bpm"] is None
+    assert ea["hrv"]["rmssd_ms"] is None

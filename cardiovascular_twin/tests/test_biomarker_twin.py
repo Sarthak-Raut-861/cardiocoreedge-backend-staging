@@ -1,5 +1,7 @@
 """Tests for the biomarker digital twin (src/biomarker_twin.py)."""
 
+from datetime import date
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -8,10 +10,16 @@ from src.biomarker_twin import BiomarkerClusterer, BiomarkerTwin, generate_cohor
 from src.data_simulator import PRESET_PROFILES, SimulatedWearableSource
 
 
-def run_twin(profile_name: str, scenario: str = "stable", seed: int = 42, days: int = 60) -> BiomarkerTwin:
+def run_twin(
+    profile_name: str,
+    scenario: str = "stable",
+    seed: int = 42,
+    days: int = 60,
+    start_date: date = date(2026, 1, 5),
+) -> BiomarkerTwin:
     prof = PRESET_PROFILES[profile_name]
     twin = BiomarkerTwin(prof.to_dict())
-    src = SimulatedWearableSource(prof, scenario=scenario, seed=seed)
+    src = SimulatedWearableSource(prof, scenario=scenario, seed=seed, start_date=start_date)
     for i, obs in enumerate(src.next_days(days)):
         twin.update(obs, day_index=i)
     return twin
@@ -52,6 +60,15 @@ class TestTrend:
         dec = run_twin("at_risk", "declining").state.cvd_score
         imp = run_twin("at_risk", "improving").state.cvd_score
         assert dec > imp + 0.05
+
+    def test_weekday_and_weekend_determinism(self):
+        # Weekday baseline (Monday 2026-01-05) vs weekend baseline (Saturday 2026-01-10)
+        wkday_imp = run_twin("at_risk", "improving", start_date=date(2026, 1, 5))
+        wkend_dec = run_twin("at_risk", "declining", start_date=date(2026, 1, 10))
+        wkend_imp = run_twin("at_risk", "improving", start_date=date(2026, 1, 10))
+        assert wkday_imp.trend == "Decreasing"
+        assert wkend_dec.trend == "Increasing"
+        assert wkend_dec.state.cvd_score > wkend_imp.state.cvd_score + 0.04
 
 
 class TestBaselines:
