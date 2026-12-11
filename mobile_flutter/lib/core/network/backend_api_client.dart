@@ -86,9 +86,12 @@ class DartIoHttpTransport implements HttpTransport {
       final text = await utf8.decoder.bind(resp).join().timeout(requestTimeout);
       return HttpResponseData(statusCode: resp.statusCode, body: text);
     } on TimeoutException {
-      throw const ApiException(
+      final hint = uri.scheme.toLowerCase() == 'https'
+          ? 'If using Render Free cloud hosting, server cold start may take up to 50s — please retry in a moment.'
+          : 'Verify your backend server is running and reachable on port 8001.';
+      throw ApiException(
         statusCode: 408,
-        message: 'Connection or request timed out contacting CardioCore backend. Verify laptop LAN IPv4 address and firewall port 8000.',
+        message: 'Connection or request timed out contacting ${uri.host}. $hint',
         isTimeout: true,
         errorKind: ApiErrorKind.timeout,
       );
@@ -103,16 +106,20 @@ class DartIoHttpTransport implements HttpTransport {
         );
       }
       if (msgLower.contains('connection refused') || msgLower.contains('econnrefused')) {
+        final portStr = uri.hasPort ? ':${uri.port}' : '';
         throw ApiException(
           statusCode: 0,
-          message: 'Backend server unavailable at ${uri.host}:${uri.port} (connection refused). Ensure uvicorn is running on 0.0.0.0:8000 and firewall allows Private TCP 8000.',
+          message: 'Backend server unavailable at ${uri.host}$portStr (connection refused). Ensure backend is running and reachable.',
           isNetworkError: true,
           errorKind: ApiErrorKind.backendUnavailable,
         );
       }
+      final netHint = uri.scheme.toLowerCase() == 'https'
+          ? 'Check internet connectivity or retry while the cloud server wakes up.'
+          : 'Ensure phone and laptop share the same Wi-Fi LAN.';
       throw ApiException(
         statusCode: 0,
-        message: 'Network failure reaching ${uri.host}: ${e.message}. Ensure phone and laptop share the same Wi-Fi LAN.',
+        message: 'Network failure reaching ${uri.host}: ${e.message}. $netHint',
         isNetworkError: true,
         errorKind: ApiErrorKind.networkFailure,
       );
@@ -133,6 +140,16 @@ class DartIoHttpTransport implements HttpTransport {
 }
 
 class BackendConfig {
+  static const String cloudStagingUrl = 'https://cardiocoreedge-api.onrender.com';
+  static const String envBackendUrl = String.fromEnvironment(
+    'CARDIOCORE_BACKEND_URL',
+    defaultValue: cloudStagingUrl,
+  );
+  static const bool envAllowLocalHttp = bool.fromEnvironment(
+    'CARDIOCORE_ALLOW_LOCAL_HTTP',
+    defaultValue: true,
+  );
+
   final String baseUrl;
   final Duration connectTimeout;
   final Duration requestTimeout;
@@ -142,8 +159,8 @@ class BackendConfig {
 
   const BackendConfig({
     this.baseUrl = '',
-    this.connectTimeout = const Duration(seconds: 5),
-    this.requestTimeout = const Duration(seconds: 12),
+    this.connectTimeout = const Duration(seconds: 15),
+    this.requestTimeout = const Duration(seconds: 35),
     this.uploadIntervalSeconds = 5,
     this.autoSyncEnabled = true,
     this.allowLocalHttp = true,
@@ -151,12 +168,24 @@ class BackendConfig {
 
   /// Strict HTTPS-only configuration for production deployments.
   const BackendConfig.production({
-    this.baseUrl = '',
-    this.connectTimeout = const Duration(seconds: 5),
-    this.requestTimeout = const Duration(seconds: 12),
+    this.baseUrl = cloudStagingUrl,
+    this.connectTimeout = const Duration(seconds: 15),
+    this.requestTimeout = const Duration(seconds: 40),
     this.uploadIntervalSeconds = 5,
     this.autoSyncEnabled = true,
   }) : allowLocalHttp = false;
+
+  /// Cloud staging configuration retaining local LAN HTTP override capability.
+  const BackendConfig.cloudStaging({
+    this.baseUrl = envBackendUrl,
+    this.connectTimeout = const Duration(seconds: 15),
+    this.requestTimeout = const Duration(seconds: 40),
+    this.uploadIntervalSeconds = 5,
+    this.autoSyncEnabled = true,
+    this.allowLocalHttp = envAllowLocalHttp,
+  });
+
+  bool get isCloudHttps => baseUrl.trim().toLowerCase().startsWith('https://');
 
   BackendConfig copyWith({
     String? baseUrl,
@@ -452,8 +481,12 @@ class BackendApiClient {
     throw lastErr ?? const ApiException(statusCode: 0, message: 'Unknown HTTP error');
   }
 
-  Future<Map<String, dynamic>> checkHealth() {
-    return _requestJson('GET', '/api/health', requireAuth: false, maxAttempts: 2);
+  Future<Map<String, dynamic>> checkHealth({int maxAttempts = 3}) {
+    return _requestJson('GET', '/api/health', requireAuth: false, maxAttempts: maxAttempts);
+  }
+
+  Future<Map<String, dynamic>> checkReadiness({int maxAttempts = 2}) {
+    return _requestJson('GET', '/api/health/ready', requireAuth: false, maxAttempts: maxAttempts);
   }
 
   Future<Map<String, dynamic>> signup({
@@ -476,12 +509,14 @@ class BackendApiClient {
   Future<Map<String, dynamic>> login({
     required String email,
     required String password,
+    int maxAttempts = 2,
   }) async {
     final res = await _requestJson(
       'POST',
       '/api/auth/login',
       body: {'email': email, 'password': password},
       requireAuth: false,
+      maxAttempts: maxAttempts,
     );
     if (res['token'] is String) {
       setToken(res['token'] as String);
@@ -499,7 +534,8 @@ class BackendApiClient {
     }
   }
 
-  Future<Map<String, dynamic>> getMe() => _requestJson('GET', '/api/me');
+  Future<Map<String, dynamic>> getMe() =>
+      _requestJson('GET', '/api/me', maxAttempts: 2);
 
   Future<Map<String, dynamic>> saveProfile(Map<String, dynamic> profile) {
     return _requestJson('PUT', '/api/profile', body: profile);
@@ -601,11 +637,11 @@ class BackendApiClient {
   }
 
   Future<Map<String, dynamic>> getCurrentTwin() {
-    return _requestJson('GET', '/api/twin/current');
+    return _requestJson('GET', '/api/twin/current', maxAttempts: 2);
   }
 
   Future<Map<String, dynamic>> getTwinIntelligence() {
-    return _requestJson('GET', '/api/twin/intelligence');
+    return _requestJson('GET', '/api/twin/intelligence', maxAttempts: 2);
   }
 
   Future<Map<String, dynamic>> getTwinLabs({int limit = 50, int offset = 0}) {

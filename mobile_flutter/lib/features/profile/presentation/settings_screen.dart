@@ -4,6 +4,7 @@ import 'package:go_router/go_router.dart';
 import '../../../app/theme/app_colors.dart';
 import '../../../app/theme/app_spacing.dart';
 import '../../../app/theme/app_typography.dart';
+import '../../../core/network/backend_api_client.dart';
 import '../../../core/state/app_mode_provider.dart';
 import '../../../core/state/backend_sync_provider.dart';
 import '../../../core/state/digital_twin_provider.dart';
@@ -92,7 +93,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       backgroundColor: AppColors.background,
       appBar: const DetailAppBar(
         title: 'System Settings',
-        subtitle: 'Backend Sync, LAN Config & Retention',
+        subtitle: 'Cloud HTTPS, LAN Config & Retention',
       ),
       body: SafeArea(
         top: false,
@@ -102,7 +103,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               // Backend API Endpoint
-              Text('FASTAPI BACKEND & LAN CONFIGURATION', style: AppTypography.label.copyWith(fontSize: 10)),
+              Text('FASTAPI BACKEND (CLOUD HTTPS OR LAN DEV)', style: AppTypography.label.copyWith(fontSize: 10)),
               const SizedBox(height: AppSpacing.xs),
               Container(
                 padding: const EdgeInsets.all(AppSpacing.md),
@@ -118,9 +119,36 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: _buildChoiceChip(
+                            label: 'Cloud Staging (HTTPS)',
+                            isSelected: sync.isCloudHttps,
+                            onTap: () async {
+                              _apiUrlCtrl.text = BackendConfig.cloudStagingUrl;
+                              await _handleTestAndSaveUrl();
+                            },
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: _buildChoiceChip(
+                            label: 'Local LAN Dev',
+                            isSelected: !sync.isCloudHttps && sync.baseUrl.isNotEmpty,
+                            onTap: () {
+                              if (sync.isCloudHttps || _apiUrlCtrl.text.trim() == BackendConfig.cloudStagingUrl) {
+                                _apiUrlCtrl.text = 'http://10.28.43.224:8001';
+                              }
+                            },
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: AppSpacing.sm),
                     AppInput(
-                      label: 'Backend URL (Laptop Wi-Fi LAN IPv4 or HTTPS)',
-                      hintText: 'http://10.248.209.151:8000',
+                      label: 'Backend URL (Cloud HTTPS or Private LAN IPv4)',
+                      hintText: BackendConfig.cloudStagingUrl,
                       controller: _apiUrlCtrl,
                       keyboardType: TextInputType.url,
                       autocorrect: false,
@@ -128,7 +156,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                     ),
                     const SizedBox(height: 6),
                     Text(
-                      'For local Wi-Fi testing, enter your laptop private RFC1918 LAN IPv4 address (10.x.x.x, 172.16–31.x.x, or 192.168.x.x from ipconfig). Public servers require HTTPS.',
+                      'Default cloud staging uses HTTPS (${BackendConfig.cloudStagingUrl}). Note: Render Free cold starts can take up to 50s on the first request. For local Wi-Fi testing, enter an RFC1918 LAN IPv4 URL.',
                       style: AppTypography.caption.copyWith(
                         color: AppColors.textMuted,
                         fontSize: 10.5,
@@ -264,10 +292,30 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                           AppInput(label: 'Email', controller: _emailCtrl),
                           const SizedBox(height: AppSpacing.sm),
                           AppInput(
-                            label: 'Password (min 6 chars)',
+                            label: 'Password (min 8 chars)',
                             controller: _pwCtrl,
                             obscureText: true,
                           ),
+                          if (_isSignup && sync.isCloudHttps) ...[
+                            const SizedBox(height: 6),
+                            Text(
+                              'Note: Public self-registration is disabled on cloud staging; sign in with an administrator-provisioned account.',
+                              style: AppTypography.caption.copyWith(
+                                color: AppColors.textMuted,
+                                fontSize: 10.5,
+                              ),
+                            ),
+                          ],
+                          if (sync.lastError != null && sync.lastError!.isNotEmpty) ...[
+                            const SizedBox(height: 6),
+                            Text(
+                              sync.lastError!,
+                              style: AppTypography.caption.copyWith(
+                                color: AppColors.attentionAmber,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ],
                           const SizedBox(height: AppSpacing.sm),
                           SizedBox(
                             width: double.infinity,

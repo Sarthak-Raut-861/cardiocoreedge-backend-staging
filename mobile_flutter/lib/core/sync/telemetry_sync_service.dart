@@ -503,10 +503,10 @@ class TelemetrySyncService {
           _lastErrorKind = e.errorKind;
           _lastUploadReachable = (e.statusCode == 401 || e.statusCode == 403);
 
-          // If backend rejects a malformed 422 payload permanently, stop retry loop
-          // without looping infinitely or silently dropping without count.
           if (e.statusCode == 401) {
             _lastError = 'Session expired — sign in again to resume uploads.';
+            _emitStatus();
+            return false;
           }
           _scheduleRetry();
           _emitStatus();

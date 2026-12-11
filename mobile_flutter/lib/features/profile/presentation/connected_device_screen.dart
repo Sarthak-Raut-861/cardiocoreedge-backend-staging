@@ -204,6 +204,14 @@ class ConnectedDeviceScreen extends ConsumerWidget {
                 child: Column(
                   children: [
                     _diagRow(
+                      'Server Target',
+                      sync.baseUrl.isEmpty
+                          ? 'Unconfigured'
+                          : (sync.isCloudHttps
+                              ? 'Cloud HTTPS (${Uri.tryParse(sync.baseUrl)?.host ?? sync.baseUrl})'
+                              : sync.baseUrl),
+                    ),
+                    _diagRow(
                       'Backend Reachable',
                       sync.reachabilityLabel,
                       valueColor: sync.reachabilityStatus == BackendReachabilityStatus.connected ||

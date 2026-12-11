@@ -64,9 +64,12 @@ class BackendSyncState {
     this.latestDerivedPpg,
   });
 
+  bool get isCloudHttps => baseUrl.trim().toLowerCase().startsWith('https://');
+
   String get reachabilityLabel => switch (reachabilityStatus) {
-        BackendReachabilityStatus.checking => 'Checking connection',
-        BackendReachabilityStatus.connected => 'Connected',
+        BackendReachabilityStatus.checking =>
+          isCloudHttps ? 'Waking / checking cloud server' : 'Checking connection',
+        BackendReachabilityStatus.connected => isCloudHttps ? 'Connected (Cloud HTTPS)' : 'Connected',
         BackendReachabilityStatus.synchronizing => 'Synchronizing',
         BackendReachabilityStatus.offlineQueued => 'Offline — queued locally',
         BackendReachabilityStatus.authRequired => 'Authentication required',
@@ -125,7 +128,10 @@ class BackendSyncState {
 }
 
 final backendApiClientProvider = Provider<BackendApiClient>((ref) {
-  final client = BackendApiClient();
+  final client = BackendApiClient(
+    config: const BackendConfig.cloudStaging(),
+    retryBaseDelay: const Duration(milliseconds: 1200),
+  );
   ref.onDispose(client.dispose);
   return client;
 });
@@ -214,6 +220,11 @@ class BackendSyncNotifier extends StateNotifier<BackendSyncState> {
         _healthProbeSeq++;
         nextReachable = true;
         nextStatus = BackendReachabilityStatus.authRequired;
+        if (_client.hasToken) {
+          _client.setToken(null);
+          _queue.savedToken = null;
+          unawaited(_queue.saveMeta());
+        }
       } else if (snap.lastUploadReachable == true) {
         // Newer live upload proved reachability; invalidate older in-flight health probes.
         _healthProbeSeq++;
@@ -228,7 +239,7 @@ class BackendSyncNotifier extends StateNotifier<BackendSyncState> {
       }
 
       state = state.copyWith(
-        isAuthenticated: isAuthNow,
+        isAuthenticated: isAuthNow && snap.lastErrorKind != ApiErrorKind.authentication,
         isBackendReachable: nextReachable,
         reachabilityStatus: nextStatus,
         healthMessage: nextStatus == BackendReachabilityStatus.connected &&
@@ -250,7 +261,9 @@ class BackendSyncNotifier extends StateNotifier<BackendSyncState> {
     });
 
     if (hasUrl) {
-      if (_client.hasToken && _queue.savedUserId == null) {
+      final healthy = await checkHealth();
+      if (_disposed) return;
+      if (healthy && _client.hasToken) {
         try {
           final me = await _client.getMe();
           if (_disposed) return;
@@ -260,13 +273,38 @@ class BackendSyncNotifier extends StateNotifier<BackendSyncState> {
             _queue.savedUserEmail = me['email']?.toString() ?? _queue.savedUserEmail;
             _queue.savedUserName = me['name']?.toString() ?? _queue.savedUserName;
             await _queue.saveMeta();
+            state = state.copyWith(
+              isAuthenticated: true,
+              userName: _queue.savedUserName,
+              userEmail: _queue.savedUserEmail,
+              reachabilityStatus: BackendReachabilityStatus.connected,
+            );
+          }
+        } on ApiException catch (e) {
+          if (_disposed) return;
+          if (e.errorKind == ApiErrorKind.authentication || e.statusCode == 401) {
+            await _handleSessionExpired(
+              'Session expired or invalidated — sign in again to resume sync.',
+            );
           }
         } catch (_) {
-          // Unresolved identity remains safely fail-closed in TelemetrySyncService.flushQueue().
+          // Transient errors stay fail-closed in TelemetrySyncService.flushQueue().
         }
       }
-      await checkHealth();
     }
+  }
+
+  Future<void> _handleSessionExpired(String message) async {
+    _client.setToken(null);
+    _queue.savedToken = null;
+    await _queue.saveMeta();
+    if (_disposed) return;
+    state = state.copyWith(
+      isAuthenticated: false,
+      isBackendReachable: true,
+      reachabilityStatus: BackendReachabilityStatus.authRequired,
+      lastError: message,
+    );
   }
 
   Future<bool> setBackendUrl(String rawUrl) async {
@@ -315,7 +353,8 @@ class BackendSyncNotifier extends StateNotifier<BackendSyncState> {
         state = state.copyWith(
           isBackendReachable: false,
           reachabilityStatus: BackendReachabilityStatus.unconfigured,
-          healthMessage: 'Enter your FastAPI laptop LAN IPv4 URL (e.g. http://192.168.1.25:8001).',
+          healthMessage:
+              'Enter Cloud URL (${BackendConfig.cloudStagingUrl}) or laptop LAN IPv4 URL.',
         );
       }
       return false;
@@ -324,7 +363,12 @@ class BackendSyncNotifier extends StateNotifier<BackendSyncState> {
     final probeSeq = ++_healthProbeSeq;
     final probeUrl = _client.config.baseUrl;
     if (!_disposed) {
-      state = state.copyWith(reachabilityStatus: BackendReachabilityStatus.checking);
+      state = state.copyWith(
+        reachabilityStatus: BackendReachabilityStatus.checking,
+        healthMessage: _client.config.isCloudHttps
+            ? 'Checking cloud backend (Render Free cold start may take up to 50s)...'
+            : 'Checking backend connection...',
+      );
     }
 
     try {
@@ -541,13 +585,14 @@ class BackendSyncNotifier extends StateNotifier<BackendSyncState> {
       if (_disposed || probeSeq != _healthProbeSeq || probeUrl != _client.config.baseUrl) {
         return;
       }
-      final isAuthErr = e.errorKind == ApiErrorKind.authentication;
+      if (e.errorKind == ApiErrorKind.authentication || e.statusCode == 401) {
+        await _handleSessionExpired('Session expired — sign in again to resume sync.');
+        return;
+      }
       state = state.copyWith(
         lastError: e.message,
-        isBackendReachable: isAuthErr,
-        reachabilityStatus: isAuthErr
-            ? BackendReachabilityStatus.authRequired
-            : BackendReachabilityStatus.offlineQueued,
+        isBackendReachable: false,
+        reachabilityStatus: BackendReachabilityStatus.offlineQueued,
       );
     }
   }
