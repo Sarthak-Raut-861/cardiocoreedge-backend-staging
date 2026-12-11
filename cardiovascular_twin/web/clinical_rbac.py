@@ -239,6 +239,8 @@ def build_clinical_rbac_router(
     # ------------------------------------------------------------------ #
     @router.post("/api/auth/doctor/signup")
     def doctor_signup(body: DoctorSignupIn):
+        if os.environ.get("CARDIOCORE_DISABLE_PUBLIC_SIGNUP", "").strip().lower() in ("1", "true", "yes", "on"):
+            raise HTTPException(403, "Public clinician registration is disabled in restricted staging.")
         email = body.email.strip().lower()
         if not email_regex.match(email):
             raise HTTPException(422, "Please enter a valid work email address")

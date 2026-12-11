@@ -341,4 +341,73 @@ def test_live_postgresql_migration_parity_concurrency_and_e2e_api(tmp_path, monk
         rb = conn.execute("SELECT COUNT(*) c FROM patient_medications WHERE user_id = ? AND medication_name = 'RollbackMed'", (pat_id,)).fetchone()["c"]
         assert rb == 0
 
+
+def test_staging_upload_quota_and_restricted_signup(tmp_path, monkeypatch):
+    test_db = tmp_path / "staging_quota_test.db"
+    monkeypatch.setattr(server, "DB_PATH", test_db)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("CARDIOCORE_ADMIN_PROVISION_KEY", "staging-admin-prov-key-999")
+    monkeypatch.setenv("CARDIOCORE_DISABLE_PUBLIC_SIGNUP", "true")
+    monkeypatch.setenv("CARDIOCORE_STAGING_MAX_BATCHES", "1")
+    server.init_db()
+
+    # Public patient & doctor registration blocked when disabled in restricted staging
+    st_pub, _ = _req("POST", "/api/auth/signup", {"email": "pub@test.local", "name": "Pub", "password": "Password123!"})
+    assert st_pub == 403
+    st_doc, _ = _req(
+        "POST",
+        "/api/auth/doctor/signup",
+        {
+            "email": "doc_pub@test.local",
+            "name": "Doc",
+            "password": "Password123!",
+            "medical_council": "NMC",
+            "registration_number": "NMC-99",
+            "specialty": "Cardiology",
+            "institution": "Test",
+        },
+    )
+    assert st_doc == 403
+
+    # Admin-key provisioning succeeds cleanly while unauthenticated key fails
+    st_no_key, _ = _req("POST", "/api/admin/patients/provision", {"email": "st_pat@test.local", "name": "St Pat", "password": "Password123!"})
+    assert st_no_key == 403
+    st_ok, pat = _req(
+        "POST",
+        "/api/admin/patients/provision",
+        {"email": "st_pat@test.local", "name": "St Pat", "password": "Password123!"},
+        extra_headers={"X-Admin-Key": "staging-admin-prov-key-999"},
+    )
+    assert st_ok == 200
+    tok = pat["token"]
+
+    batch1 = {
+        "batchId": "quota-b1",
+        "deviceId": "esp32-q",
+        "sessionId": "quota-s1",
+        "sequenceNumber": 1,
+        "startTimestamp": 100.0,
+        "endTimestamp": 105.0,
+        "mobileReceivedTimestamp": 105.1,
+        "signalQuality": "UNKNOWN",
+        "ecgSamples": [1, 2, 3],
+        "ecgUnit": "adc_counts",
+        "ecgSampleRate": 250.0,
+        "sampleCount": 3,
+        "packetCount": 1,
+        "sensorAvailability": {"ecg": True},
+    }
+    assert _req("POST", "/api/telemetry/batch", batch1, token=tok)[0] == 200
+    # Duplicate idempotency retry still returns 200 ACK even when quota reached
+    st_dup, dup_res = _req("POST", "/api/telemetry/batch", batch1, token=tok)
+    assert st_dup == 200 and dup_res["duplicate"] is True
+
+    # New non-duplicate upload rejects gracefully with 507 without deleting existing batch
+    batch2 = dict(batch1, batchId="quota-b2", sequenceNumber=2, startTimestamp=105.0, endTimestamp=110.0)
+    assert _req("POST", "/api/telemetry/batch", batch2, token=tok)[0] == 507
+    st_met, met = _req("GET", "/api/metrics", extra_headers={"X-Admin-Key": "staging-admin-prov-key-999"})
+    assert st_met == 200 and met["staging_quota"]["quota_reached"] is True
+    assert met["staging_quota"]["auto_prune_enabled"] is False
+    assert met["aggregate_counts"]["telemetry_batches_count"] == 1
+
     close_all_pg_pools()

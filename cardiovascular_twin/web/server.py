@@ -433,6 +433,7 @@ def operational_metrics(
         n_users = int(conn.execute("SELECT COUNT(*) c FROM users").fetchone()["c"])
         n_labs = int(conn.execute("SELECT COUNT(*) c FROM patient_lab_results").fetchone()["c"])
         n_anomalies = int(conn.execute("SELECT COUNT(*) c FROM twin_anomalies").fetchone()["c"])
+    max_batches = int(os.environ.get("CARDIOCORE_STAGING_MAX_BATCHES", "0") or 0)
     return {
         "ok": True,
         "db_backend": dialect,
@@ -442,6 +443,12 @@ def operational_metrics(
             "recording_sessions_count": n_sessions,
             "lab_results_count": n_labs,
             "anomalies_count": n_anomalies,
+        },
+        "staging_quota": {
+            "max_telemetry_batches": max_batches if max_batches > 0 else None,
+            "current_telemetry_batches": n_batches,
+            "quota_reached": bool(max_batches > 0 and n_batches >= max_batches),
+            "auto_prune_enabled": False,
         },
         "runtime_counters": METRICS.snapshot(),
     }
@@ -856,8 +863,11 @@ def run_twin_estimate(profile: Dict[str, Any], days: int = 60,
 # --------------------------------------------------------------------------- #
 # Auth routes
 # --------------------------------------------------------------------------- #
-@app.post("/api/auth/signup")
-def signup(body: SignupIn):
+def _is_public_signup_disabled() -> bool:
+    return os.environ.get("CARDIOCORE_DISABLE_PUBLIC_SIGNUP", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _create_patient_account(body: SignupIn) -> Dict[str, Any]:
     email = body.email.strip().lower()
     if not EMAIL_RE.match(email):
         raise HTTPException(422, "Please enter a valid email address")
@@ -882,6 +892,27 @@ def signup(body: SignupIn):
         "email": email,
         "has_profile": False,
     }
+
+
+@app.post("/api/auth/signup")
+def signup(body: SignupIn):
+    if _is_public_signup_disabled():
+        raise HTTPException(403, "Public registration is disabled in restricted staging.")
+    return _create_patient_account(body)
+
+
+@app.post("/api/admin/patients/provision")
+def admin_provision_patient(
+    body: SignupIn,
+    x_admin_key: Optional[str] = Header(None, alias="X-Admin-Key"),
+):
+    """Administrator-only synthetic staging patient provisioning when public signup is locked."""
+    expected = os.environ.get("CARDIOCORE_ADMIN_PROVISION_KEY", "").strip()
+    if len(expected) < 16:
+        raise HTTPException(503, "Admin provisioning is disabled (CARDIOCORE_ADMIN_PROVISION_KEY not configured).")
+    if not x_admin_key or not hmac.compare_digest(x_admin_key.strip(), expected):
+        raise HTTPException(403, "Valid X-Admin-Key required.")
+    return _create_patient_account(body)
 
 
 @app.post("/api/auth/login")
@@ -1042,6 +1073,16 @@ def ingest_telemetry_batch(body: TelemetryBatchIn, authorization: Optional[str] 
                 "duplicate": True,
                 "serverReceivedTimestamp": now,
             }
+
+        max_batches = int(os.environ.get("CARDIOCORE_STAGING_MAX_BATCHES", "0") or 0)
+        if max_batches > 0:
+            cur_count = int(conn.execute("SELECT COUNT(*) c FROM telemetry_batches").fetchone()["c"])
+            if cur_count >= max_batches:
+                METRICS.inc("upload_failures_total")
+                raise HTTPException(
+                    507,
+                    f"Staging upload quota reached ({cur_count}/{max_batches} batches); uploads paused without automatic deletion.",
+                )
 
         # Detect device timestamp rollover / ESP32 reboot within session or device
         reboot_detected = bool(body.deviceRebootDetected)
