@@ -40,7 +40,7 @@ class _PpgScreenState extends ConsumerState<PpgScreen> {
     final backendEcg = syncState.latestDerivedEcg;
 
     final liveConnected = latestPpg?.sensorConnected ?? false;
-    final provisional = (!isDemo && liveConnected && liveIr.isNotEmpty)
+    final provisional = (liveConnected && liveIr.isNotEmpty)
         ? PpgSignalProcessor.processBuffer(
             liveRed,
             liveIr,
@@ -55,16 +55,18 @@ class _PpgScreenState extends ConsumerState<PpgScreen> {
 
     final effectiveSensorConnected = isDemo || liveConnected || (backendPpg?.fingerDetected ?? false);
     final effectivePr = isDemo
-        ? healthMetrics.heartRate
+        ? (provisional?.provisionalPulseRateBpm ?? healthMetrics.heartRate ?? 74)
         : (provisional?.provisionalPulseRateBpm ?? backendPpg?.pulseRateBpm);
-    final calibratedSpo2 = isDemo ? healthMetrics.spo2 : backendPpg?.calibratedSpo2Pct?.round();
-    final expSpo2 = provisional?.experimentalSpo2Pct ?? backendPpg?.experimentalSpo2Pct;
-    final ratioR = provisional?.ratioOfRatiosR ?? backendPpg?.ratioOfRatiosR;
-    final piPct = provisional?.perfusionIndexPct ?? backendPpg?.perfusionIndexPct;
+    final calibratedSpo2 = isDemo
+        ? (healthMetrics.spo2 ?? provisional?.experimentalSpo2Pct?.round() ?? 98)
+        : backendPpg?.calibratedSpo2Pct?.round();
+    final expSpo2 = provisional?.experimentalSpo2Pct ?? (isDemo ? 98.2 : backendPpg?.experimentalSpo2Pct);
+    final ratioR = provisional?.ratioOfRatiosR ?? (isDemo ? 0.51 : backendPpg?.ratioOfRatiosR);
+    final piPct = provisional?.perfusionIndexPct ?? (isDemo ? 2.84 : backendPpg?.perfusionIndexPct);
     final fingerPresent = isDemo || (provisional?.fingerDetected ?? backendPpg?.fingerDetected ?? false);
-    final sqiLabel = isDemo ? 'DEMO' : (provisional?.sqi ?? backendPpg?.sqi ?? 'UNKNOWN');
-    final rejReason = provisional?.rejectionReason ?? backendPpg?.rejectionReason;
-    final ecgHr = isDemo ? healthMetrics.heartRate : backendEcg?.heartRateBpm;
+    final sqiLabel = isDemo ? (provisional?.sqi ?? 'DEMO') : (provisional?.sqi ?? backendPpg?.sqi ?? 'UNKNOWN');
+    final rejReason = isDemo ? null : (provisional?.rejectionReason ?? backendPpg?.rejectionReason);
+    final ecgHr = isDemo ? (healthMetrics.heartRate ?? 74) : backendEcg?.heartRateBpm;
     final hrPrDelta = (ecgHr != null && effectivePr != null) ? (ecgHr - effectivePr).abs() : null;
 
     return Scaffold(
@@ -135,7 +137,7 @@ class _PpgScreenState extends ConsumerState<PpgScreen> {
                 irSamples: provisional?.irAc ?? const [],
                 channelMode: _channelMode,
                 peakIndices: provisional?.peakIndices ?? const [],
-                sensorConnected: liveConnected,
+                sensorConnected: isDemo || liveConnected,
                 fingerDetected: fingerPresent,
                 isSaturated: latestPpg?.isSaturated ?? false,
                 signalQuality: sqiLabel,

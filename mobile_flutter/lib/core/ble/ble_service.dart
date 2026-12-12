@@ -910,8 +910,12 @@ class MockBleService implements BleService {
 
   Timer? _telemetryTimer;
   Timer? _ecgTimer;
+  Timer? _ppgTimer;
   double _ecgPhase = 0.0;
+  double _ppgPhase = 0.0;
   int _sequenceCounter = 0;
+  int _ppgSequenceCounter = 0;
+  int _uptimeSeconds = 0;
 
   MockBleService() {
     _connectionStateController.add(_currentStatus);
@@ -1032,6 +1036,46 @@ class MockBleService implements BleService {
       ));
     });
 
+    // 5 Hz timer: Emits 10 Red + 10 IR optical samples every 200ms = 50 Hz Demo PPG
+    _ppgTimer = Timer.periodic(const Duration(milliseconds: 200), (timer) {
+      if (_currentStatus != BleConnectionStatus.streaming) return;
+
+      final redSamples = <double>[];
+      final irSamples = <double>[];
+      for (int i = 0; i < 10; i++) {
+        _ppgPhase += (2.0 * math.pi) / 50.0 * (74.0 / 60.0);
+        if (_ppgPhase > 2.0 * math.pi) _ppgPhase -= 2.0 * math.pi;
+
+        final p = _ppgPhase / (2.0 * math.pi);
+        final systolic = math.exp(-math.pow((p - 0.22) / 0.09, 2));
+        final dicrotic = 0.36 * math.exp(-math.pow((p - 0.46) / 0.11, 2));
+        final pulse = systolic + dicrotic - 0.38;
+        final jitter = (math.Random().nextDouble() - 0.5) * 18.0;
+
+        irSamples.add((104200.0 + pulse * 1150.0 + jitter).roundToDouble());
+        redSamples.add((96400.0 + pulse * 590.0 + jitter * 0.6).roundToDouble());
+      }
+
+      _ppgSequenceCounter = (_ppgSequenceCounter + 1) % 256;
+      final now = DateTime.now();
+      _ppgController.add(BlePpgBatch(
+        timestamp: now,
+        deviceTimestampMs: now.millisecondsSinceEpoch & 0xFFFFFFFF,
+        sequenceNumber: _ppgSequenceCounter,
+        ppgFlags: 0x05,
+        sampleRateHz: 50,
+        redSamples: redSamples,
+        irSamples: irSamples,
+        fingerPresent: true,
+        isSaturated: false,
+        fifoOverflow: false,
+        isCalibrated: true,
+        sensorConnected: true,
+        i2cFault: false,
+        signalQuality: BleSignalQuality.good,
+      ));
+    });
+
     // 1 Hz timer: Demo Mode telemetry (skin temperature permanently removed)
     _telemetryTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
       if (_currentStatus != BleConnectionStatus.streaming) return;
@@ -1039,6 +1083,14 @@ class MockBleService implements BleService {
       final now = DateTime.now();
       final hrJitter = (math.Random().nextInt(5) - 2);
       final currentHr = (74 + hrJitter).clamp(65, 88);
+
+      _heartbeatController.add(BleHeartbeat(
+        timestampMs: now.millisecondsSinceEpoch & 0xFFFFFFFF,
+        uptimeSeconds: _uptimeSeconds++,
+        firmwareVersion: 'v1.1.0-demo',
+        statusFlags: 0x39,
+        batteryPct: 78,
+      ));
 
       _heartRateController.add(BleHeartRate(
         bpm: currentHr,
@@ -1093,6 +1145,8 @@ class MockBleService implements BleService {
   void _stopSimulatedStreams() {
     _ecgTimer?.cancel();
     _ecgTimer = null;
+    _ppgTimer?.cancel();
+    _ppgTimer = null;
     _telemetryTimer?.cancel();
     _telemetryTimer = null;
   }
