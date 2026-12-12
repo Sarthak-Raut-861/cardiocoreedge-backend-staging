@@ -302,4 +302,65 @@ void main() {
       }
     }
   });
+
+  test('Concurrent saveMeta, enqueue, quarantine export, and restart recovery avoid tmp races cleanly', () async {
+    final tmpDir = await Directory.systemTemp.createTemp('cc_s5b3_concurrency_');
+    try {
+      final queue = OfflineTelemetryQueue(overrideDir: tmpDir)
+        ..savedBaseUrl = 'https://cardiocoreedge-api.onrender.com'
+        ..savedToken = 'tok-conc'
+        ..savedUserId = 2
+        ..savedUserEmail = 'staging.patient1@cardiocore.test'
+        ..savedUserName = 'Staging Patient One';
+
+      await queue.enqueue(TelemetryBatchPayload.fromStorageJson(_legacyBatchJson(801)), quarantineIfUnattributed: true);
+
+      final futures = <Future<void>>[];
+      for (int i = 0; i < 20; i++) {
+        queue.savedToken = i == 19 ? 'final-concurrent-token' : 'tok-$i';
+        futures.add(queue.saveMeta());
+        futures.add(
+          queue.enqueue(
+            TelemetryBatchPayload(
+              batchId: 'conc-b-$i',
+              deviceId: 'esp32',
+              sessionId: 'esp32c3-conc',
+              sequenceNumber: i + 1,
+              startTimestamp: 100.0 + i * 5,
+              endTimestamp: 105.0 + i * 5,
+              mobileReceivedTimestamp: 105.1 + i * 5,
+              signalQuality: 'GOOD',
+              ecgSamples: const [10.0, -5.0, 8.0],
+              sampleCount: 3,
+              packetCount: 1,
+              sensorAvailability: const {'ecg': true},
+              ownerBackendUrl: 'https://cardiocoreedge-api.onrender.com',
+              ownerUserId: 2,
+              ownerUserEmail: 'staging.patient1@cardiocore.test',
+            ),
+          ),
+        );
+        if (i % 4 == 0) {
+          futures.add(queue.exportQuarantinedLegacyBackup().then((_) {}));
+        }
+      }
+      await Future.wait(futures);
+
+      final leftoverTmps = tmpDir.listSync().where((e) => e.path.endsWith('.tmp')).toList();
+      expect(leftoverTmps, isEmpty);
+
+      final restarted = OfflineTelemetryQueue(overrideDir: tmpDir);
+      await restarted.load();
+      expect(restarted.savedToken, 'final-concurrent-token');
+      expect(restarted.savedUserId, 2);
+      expect(restarted.quarantinedCount, 1);
+      expect(restarted.pendingCount, 20);
+      expect(restarted.legacyBackupFilePath, isNotNull);
+      expect(await File(restarted.legacyBackupFilePath!).exists(), isTrue);
+    } finally {
+      if (await tmpDir.exists()) {
+        await tmpDir.delete(recursive: true);
+      }
+    }
+  });
 }

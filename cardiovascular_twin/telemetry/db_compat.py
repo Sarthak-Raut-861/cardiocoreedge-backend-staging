@@ -736,9 +736,9 @@ def _pg_connect_timeout_seconds() -> int:
 
 def _pg_pool_timeout_seconds() -> float:
     try:
-        val = float(os.environ.get("CARDIOCORE_PG_POOL_TIMEOUT", "15") or 15)
+        val = float(os.environ.get("CARDIOCORE_PG_POOL_TIMEOUT", "8") or 8)
     except ValueError:
-        val = 15.0
+        val = 8.0
     return max(3.0, min(val, 60.0))
 
 
@@ -966,7 +966,7 @@ def get_pg_pool(database_url: str) -> Any:
     with _PG_LOCK:
         pool = _PG_POOLS.get(norm)
         if pool is None:
-            pool_max = max(2, int(os.environ.get("CARDIOCORE_PG_POOL_MAX", "5") or 5))
+            pool_max = max(2, min(10, int(os.environ.get("CARDIOCORE_PG_POOL_MAX", "8") or 8)))
             pool_timeout = _pg_pool_timeout_seconds()
             pool = ConnectionPool(
                 conninfo=norm,

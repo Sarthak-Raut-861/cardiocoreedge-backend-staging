@@ -193,7 +193,9 @@ void main() {
       );
       await sync.start();
       final notifier = BackendSyncNotifier(client, queue, sync);
-      await Future<void>.delayed(const Duration(milliseconds: 40));
+      for (int wait = 0; wait < 40 && (notifier.state.reachabilityStatus == BackendReachabilityStatus.checking || notifier.state.reachabilityStatus == BackendReachabilityStatus.unconfigured); wait++) {
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+      }
 
       // Startup /api/me 401 clears invalid token & prompts re-login while preserving pending batch!
       expect(notifier.state.isAuthenticated, isFalse);
@@ -243,12 +245,18 @@ void main() {
       twinNotifier.dispose();
 
       notifier.dispose();
-      sync.dispose();
+      await sync.dispose();
       repo.dispose();
       mockBle.dispose();
+      await queue.flushPendingWrites();
     } finally {
       if (await tmpDir.exists()) {
-        await tmpDir.delete(recursive: true);
+        try {
+          await tmpDir.delete(recursive: true);
+        } catch (_) {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          await tmpDir.delete(recursive: true);
+        }
       }
     }
   });

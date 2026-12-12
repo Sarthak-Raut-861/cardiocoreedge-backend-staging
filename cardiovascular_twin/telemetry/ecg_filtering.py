@@ -23,6 +23,7 @@ Strict guarantees:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import lru_cache
 import math
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -94,6 +95,7 @@ class EcgFilteredResult:
         }
 
 
+@lru_cache(maxsize=32)
 def _design_notch_sos(notch_hz: Optional[float], fs: float, q: float) -> Optional[np.ndarray]:
     if notch_hz is None or notch_hz >= fs * 0.48:
         return None
@@ -101,31 +103,63 @@ def _design_notch_sos(notch_hz: Optional[float], fs: float, q: float) -> Optiona
     return signal.tf2sos(b, a)
 
 
-def _design_vis_sos(cfg: EcgFilterConfig) -> Tuple[Optional[np.ndarray], np.ndarray]:
-    """Return (notch_sos, bandpass_sos) for ECG morphology visualization."""
-    fs = cfg.sample_rate_hz
-    notch = _design_notch_sos(cfg.notch_hz, fs, cfg.notch_q)
-    hp = signal.butter(cfg.vis_order, cfg.vis_highpass_hz, btype="highpass", fs=fs, output="sos")
-    lp = signal.butter(cfg.vis_order * 2, cfg.vis_lowpass_hz, btype="lowpass", fs=fs, output="sos")
+@lru_cache(maxsize=32)
+def _design_vis_sos_cached(
+    fs: float,
+    vis_order: int,
+    vis_highpass_hz: float,
+    vis_lowpass_hz: float,
+    notch_hz: Optional[float],
+    notch_q: float,
+) -> Tuple[Optional[np.ndarray], np.ndarray]:
+    notch = _design_notch_sos(notch_hz, fs, notch_q)
+    hp = signal.butter(vis_order, vis_highpass_hz, btype="highpass", fs=fs, output="sos")
+    lp = signal.butter(vis_order * 2, vis_lowpass_hz, btype="lowpass", fs=fs, output="sos")
     bp = np.vstack([hp, lp])
     return notch, bp
 
 
-def _design_qrs_sos(cfg: EcgFilterConfig) -> np.ndarray:
-    """Design 5-15 Hz Butterworth bandpass SOS for QRS enhancement."""
-    fs = cfg.sample_rate_hz
+def _design_vis_sos(cfg: EcgFilterConfig) -> Tuple[Optional[np.ndarray], np.ndarray]:
+    """Return (notch_sos, bandpass_sos) for ECG morphology visualization."""
+    return _design_vis_sos_cached(
+        float(cfg.sample_rate_hz),
+        int(cfg.vis_order),
+        float(cfg.vis_highpass_hz),
+        float(cfg.vis_lowpass_hz),
+        cfg.notch_hz,
+        float(cfg.notch_q),
+    )
+
+
+@lru_cache(maxsize=32)
+def _design_qrs_sos_cached(fs: float, qrs_order: int, qrs_low_hz: float, qrs_high_hz: float) -> np.ndarray:
     return signal.butter(
-        cfg.qrs_order,
-        [cfg.qrs_low_hz, cfg.qrs_high_hz],
+        qrs_order,
+        [qrs_low_hz, qrs_high_hz],
         btype="bandpass",
         fs=fs,
         output="sos",
     )
 
 
+def _design_qrs_sos(cfg: EcgFilterConfig) -> np.ndarray:
+    """Design 5-15 Hz Butterworth bandpass SOS for QRS enhancement."""
+    return _design_qrs_sos_cached(
+        float(cfg.sample_rate_hz),
+        int(cfg.qrs_order),
+        float(cfg.qrs_low_hz),
+        float(cfg.qrs_high_hz),
+    )
+
+
+@lru_cache(maxsize=32)
+def _design_baseline_sos_cached(fs: float, vis_highpass_hz: float) -> np.ndarray:
+    return signal.butter(2, vis_highpass_hz, btype="lowpass", fs=fs, output="sos")
+
+
 def _design_baseline_sos(cfg: EcgFilterConfig) -> np.ndarray:
     """Design 0.5 Hz low-pass SOS to estimate baseline wander magnitude."""
-    return signal.butter(2, cfg.vis_highpass_hz, btype="lowpass", fs=cfg.sample_rate_hz, output="sos")
+    return _design_baseline_sos_cached(float(cfg.sample_rate_hz), float(cfg.vis_highpass_hz))
 
 
 class StatefulEcgFilter:

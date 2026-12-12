@@ -291,6 +291,8 @@ class OfflineTelemetryQueue {
 
   Directory? _resolvedDir;
   bool _loaded = false;
+  final Map<String, Future<void>> _writeChains = {};
+  int _writeSeq = 0;
 
   OfflineTelemetryQueue({
     this.maxQueueBatches = 360, // ~30 min @ 5s/batch per active scope
@@ -609,13 +611,34 @@ class OfflineTelemetryQueue {
     return bf;
   }
 
-  Future<void> _atomicWrite(File target, String content) async {
-    final tmp = File('${target.path}.tmp');
-    await tmp.writeAsString(content, flush: true);
-    if (await target.exists()) {
-      await target.delete();
-    }
-    await tmp.rename(target.path);
+  Future<void> _atomicWrite(File target, String content) {
+    final key = target.path;
+    final prev = _writeChains[key] ?? Future<void>.value();
+    final next = prev.catchError((_) {}).then((_) async {
+      final tmp = File('${target.path}.${++_writeSeq}.tmp');
+      try {
+        await tmp.writeAsString(content, flush: true);
+        if (await target.exists()) {
+          await target.delete();
+        }
+        await tmp.rename(target.path);
+      } finally {
+        if (await tmp.exists()) {
+          try {
+            await tmp.delete();
+          } catch (_) {}
+        }
+      }
+    });
+    _writeChains[key] = next;
+    return next;
+  }
+
+  /// Waits for any serialized in-flight file writes to finish cleanly.
+  Future<void> flushPendingWrites() async {
+    final pending = _writeChains.values.toList();
+    if (pending.isEmpty) return;
+    await Future.wait(pending.map((f) => f.catchError((_) {})));
   }
 
   Future<void> saveMeta() async {

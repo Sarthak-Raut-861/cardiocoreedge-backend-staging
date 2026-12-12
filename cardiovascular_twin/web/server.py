@@ -400,8 +400,21 @@ def init_db() -> None:
 
 @app.exception_handler(Exception)
 async def unhandled_error(request, exc: Exception):
-    """Surface unexpected errors cleanly without leaking sensitive payloads."""
+    """Surface unexpected or transient DB availability errors cleanly without leaking sensitive payloads."""
     from fastapi.responses import JSONResponse
+    from telemetry.db_compat import HAS_PSYCOPG, PoolTimeout, SchemaReadinessError, psycopg as _pg_mod
+
+    is_db_unavail = isinstance(exc, SchemaReadinessError)
+    if PoolTimeout is not None and isinstance(exc, PoolTimeout):
+        is_db_unavail = True
+    if HAS_PSYCOPG and _pg_mod is not None and isinstance(exc, _pg_mod.OperationalError):
+        is_db_unavail = True
+    if is_db_unavail:
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "Database connection temporarily unavailable. Please retry shortly."},
+            headers={"Retry-After": "2"},
+        )
     return JSONResponse(status_code=500, content={"detail": f"Server error: {type(exc).__name__}"})
 
 

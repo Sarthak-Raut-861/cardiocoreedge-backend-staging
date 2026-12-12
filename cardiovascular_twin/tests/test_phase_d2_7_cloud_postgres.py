@@ -876,10 +876,46 @@ def test_admin_clinician_provisioning_validation_conflicts_rollback_and_audit(mo
         orphan = conn.execute("SELECT id FROM users WHERE email = 'rollback.doc@cardiocore.test'").fetchone()
         assert orphan is None, "Failed transaction left an orphaned user record!"
 
-    # 9. Verify administrative rate limiting returns 429 cleanly
+    # 9. Verify unconsented & revoked doctor overview / IDOR / scope enforcement on restricted Postgres role
+    doc_uid = int(created["user_id"])
+    pat_uid = int(pat["user_id"])
+    st_v, _ = _req("POST", f"/api/admin/doctors/{doc_uid}/verify", {"verification_status": "VERIFIED"}, extra_headers={"X-Admin-Key": admin_key})
+    assert st_v == 200
+    st_pl, pl_body = _req("POST", "/api/auth/login", {"email": "staging.pat1@cardiocore.test", "password": "UniquePatPassword!23"})
+    assert st_pl == 200
+    pat_tok = pl_body["token"]
+    st_dl, dl_body2 = _req("POST", "/api/auth/doctor/login", {"email": "staging.doctor1@cardiocore.test", "password": base_doc["password"]})
+    assert st_dl == 200 and dl_body2["verification_status"] == "VERIFIED"
+    vdoc_tok = dl_body2["token"]
+
+    assert _req("GET", f"/api/doctor/patients/{pat_uid}/overview", token=vdoc_tok)[0] == 403
+    assert _req("GET", "/api/doctor/patients/99999/overview", token=vdoc_tok)[0] == 403
+    assert _req("POST", "/api/consents/grant", {"doctor_id": doc_uid, "scope": "telemetry_only"}, token=pat_tok)[0] == 200
+    st_ov_to, ov_to = _req("GET", f"/api/doctor/patients/{pat_uid}/overview", token=vdoc_tok)
+    assert st_ov_to == 200 and ov_to["twin_access_permitted"] is False
+    assert _req("GET", f"/api/doctor/patients/{pat_uid}/twin", token=vdoc_tok)[0] == 403
+    assert _req("GET", f"/api/doctor/patients/{pat_uid}/twin/intelligence", token=vdoc_tok)[0] == 403
+    assert _req("POST", "/api/consents/revoke", {"doctor_id": doc_uid}, token=pat_tok)[0] == 200
+    assert _req("GET", f"/api/doctor/patients/{pat_uid}/overview", token=vdoc_tok)[0] == 403
+
+    # 10. Verify administrative rate limiting returns 429 cleanly
     AUTH_RATE_LIMITER.reset()
     monkeypatch.setenv("CARDIOCORE_ADMIN_RATE_LIMIT", "2")
     assert _req("POST", "/api/admin/doctors/provision", base_doc, extra_headers={"X-Admin-Key": "bad1"})[0] == 403
     assert _req("POST", "/api/admin/doctors/provision", base_doc, extra_headers={"X-Admin-Key": "bad2"})[0] == 403
     assert _req("POST", "/api/admin/doctors/provision", base_doc, extra_headers={"X-Admin-Key": admin_key})[0] == 429
     AUTH_RATE_LIMITER.reset()
+
+
+def test_transient_db_pool_error_maps_to_sanitized_503():
+    """PoolTimeout / DB outage maps to sanitized HTTP 503 with Retry-After and zero secret leakage."""
+    from telemetry.db_compat import PoolTimeout, SchemaReadinessError
+
+    exc_cls = PoolTimeout if PoolTimeout is not None else SchemaReadinessError
+    resp = asyncio.run(server.unhandled_error(None, exc_cls("postgresql://user:Secret123@host/db timeout")))
+    assert resp.status_code == 503
+    assert resp.headers.get("Retry-After") == "2"
+    body = resp.body.decode("utf-8")
+    assert "Secret123" not in body
+    assert "postgresql://" not in body
+    assert "temporarily unavailable" in body
