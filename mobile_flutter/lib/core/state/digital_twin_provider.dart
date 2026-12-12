@@ -42,10 +42,9 @@ class DigitalTwinState {
     this.unavailableChannels = const [],
     this.baselineChannels = const {},
     this.factorProvenance = const {
-      'total_factors': 72,
-      'active_factors': 70,
-      'retired_factors': 2,
-      'retired_ids': ['F34', 'F35'],
+      'total_factors': 40,
+      'active_factors': 40,
+      'current_scope_count': 40,
     },
     this.phaseHIntelligence = const {},
     this.warmupRequired = 14,
@@ -117,7 +116,6 @@ class DigitalTwinState {
           'hrv_rmssd',
           'spo2',
           'battery',
-          'skin_temperature (removed)',
         ],
       );
     }
@@ -159,7 +157,7 @@ class DigitalTwinState {
         'lipids_panel',
         'clinical_profile',
       ],
-      unavailableChannels: const ['skin_temperature (removed)'],
+      unavailableChannels: const [],
       baselineChannels: const {
         'motion_index': {'n': 86, 'mean': 0.03, 'std': 0.01},
         'resting_heart_rate': {'n': 42, 'mean': 72.0, 'std': 3.4},
@@ -167,12 +165,9 @@ class DigitalTwinState {
         'spo2': {'n': 42, 'mean': 98.2, 'std': 0.5},
       },
       factorProvenance: const {
-        'total_factors': 72,
-        'active_factors': 70,
-        'retired_factors': 2,
-        'retired_ids': ['F34', 'F35'],
+        'total_factors': 40,
+        'active_factors': 40,
         'current_scope_count': 40,
-        'future_scope_count': 32,
         'directly_measured_count': 6,
         'laboratory_measured_count': 7,
         'patient_reported_count': 13,

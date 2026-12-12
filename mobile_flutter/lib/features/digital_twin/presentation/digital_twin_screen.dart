@@ -648,7 +648,7 @@ class _DigitalTwinScreenState extends ConsumerState<DigitalTwinScreen>
                             ),
                             const SizedBox(height: 8),
                             Text(
-                              'Factor Registry: ${prov['active_factors'] ?? 70} active + ${prov['retired_factors'] ?? 2} retired (${(prov['retired_ids'] as List?)?.join(", ") ?? "F34, F35"})',
+                              'Active Twin Factors: ${prov['current_scope_count'] ?? 40}',
                               style: AppTypography.monoXs.copyWith(color: AppColors.textMuted),
                             ),
                           ],

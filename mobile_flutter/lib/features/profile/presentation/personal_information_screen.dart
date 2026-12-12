@@ -74,7 +74,7 @@ class _PersonalInformationScreenState extends ConsumerState<PersonalInformationS
                     Text('Biometrics & Demographics', style: AppTypography.heading2),
                     const SizedBox(height: 4),
                     Text(
-                      'Anchors the 72-factor framework body composition and hemodynamic normal ranges.',
+                      'Anchors your 40-factor Digital Twin body composition and hemodynamic normal ranges.',
                       style: AppTypography.caption.copyWith(color: AppColors.textSecondary, height: 1.4),
                     ),
                     const SizedBox(height: AppSpacing.md),

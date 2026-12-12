@@ -322,8 +322,7 @@ class LiveHealthView extends ConsumerWidget {
               ),
               child: Text(
                 'No eligible ECG HR/HRV window accepted (${authEcg?.rejectionReason ?? provisional?.rejectionReason ?? "awaiting valid Lead-I telemetry"}). '
-                'Physiological Digital Twin baselines remain gated until hardware electrical safety is validated; '
-                'SpO₂ is disabled (MAX30100 off) and skin temperature is permanently removed.',
+                'Physiological Digital Twin baselines remain gated until hardware electrical safety is validated and optical PPG is active.',
                 style: AppTypography.captionMedium.copyWith(color: AppColors.textMuted),
               ),
             ),

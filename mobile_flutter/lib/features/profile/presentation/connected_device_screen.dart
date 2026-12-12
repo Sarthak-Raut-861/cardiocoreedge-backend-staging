@@ -316,12 +316,6 @@ class ConnectedDeviceScreen extends ConsumerWidget {
                     : 'Unavailable — No battery measurement hardware (0xFF sentinel)',
                 statusColor: AppColors.textMuted,
               ),
-              _sensorRow(
-                Icons.thermostat_rounded,
-                'Skin Temperature (19B10006)',
-                'Permanently Removed from CardioCore hardware & protocol',
-                statusColor: AppColors.textFaint,
-              ),
               const SizedBox(height: AppSpacing.xl),
             ],
           ),
