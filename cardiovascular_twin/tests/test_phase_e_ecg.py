@@ -46,6 +46,7 @@ from telemetry.ecg_qrs import (  # noqa: E402
     compute_hrv,
     extract_rr_and_nn_intervals,
 )
+from telemetry.models import SignalQuality, TelemetryObservation  # noqa: E402
 from telemetry.ecg_persistence import (  # noqa: E402
     analyze_and_persist_session,
     get_latest_derived_ecg_summary,
@@ -438,3 +439,119 @@ def test_e4_ingestion_idempotency_rbac_and_twin_gate(isolated_phase_e_db, monkey
     assert st_rv == 200
     st_rev, _ = _api("GET", f"/api/doctor/patients/{pat_uid}/telemetry/session/{sess_id}/ecg-analysis", token=doctor_token)
     assert st_rev == 403
+
+
+def _make_obs(
+    idx: int,
+    samples: list[float],
+    start_ts: float,
+    end_ts: float,
+    *,
+    seq_gaps: int = 0,
+    dev_ts: float | None = None,
+) -> TelemetryObservation:
+    return TelemetryObservation(
+        user_id=77,
+        device_id="esp32c3-timebase",
+        session_id="sess-tb",
+        batch_id=f"tb-{idx}",
+        sequence_number=idx,
+        start_timestamp=start_ts,
+        end_timestamp=end_ts,
+        device_timestamp=dev_ts if dev_ts is not None else (10.0 + start_ts),
+        server_received_timestamp=end_ts + 0.05,
+        signal_quality=SignalQuality.UNKNOWN,
+        ecg_samples=samples,
+        ecg_sample_rate=250.0,
+        sample_count=len(samples),
+        packet_count=max(1, len(samples) // 25),
+        ecg_unit="adc_counts",
+        ecg_sequence_gaps=seq_gaps,
+        motion_index=0.01,
+        motion_activity="resting",
+    )
+
+
+def test_e5_ecg_timebase_integrity_and_rejection_gates():
+    sig = _synthetic_ecg(70.0, hr_bpm=72.0, noise_std=2.0)
+
+    # 1. Uniform 250 Hz clean session -> VALID_NOMINAL, physiological HR + short HRV eligible
+    uni_obs = [
+        _make_obs(i, sig[i * 1250 : (i + 1) * 1250].tolist(), float(i * 5), float((i + 1) * 5))
+        for i in range(14)
+    ]
+    res_uni = analyze_ecg_observations(uni_obs, notch_hz=50.0)
+    d_uni = res_uni.to_dict()
+    assert d_uni["nominal_sample_rate_hz"] == 250.0
+    assert d_uni["effective_sample_rate_hz"] == pytest.approx(250.0, abs=0.1)
+    assert d_uni["nominal_duration_seconds"] == pytest.approx(70.0, abs=0.01)
+    assert d_uni["active_duration_seconds"] == pytest.approx(70.0, abs=0.01)
+    assert d_uni["wall_duration_seconds"] == pytest.approx(70.0, abs=0.01)
+    assert d_uni["timebase"]["status"] == "VALID_NOMINAL"
+    assert d_uni["timebase"]["valid_for_physiology"] is True
+    assert res_uni.heart_rate.eligible is True
+    assert abs((res_uni.heart_rate.bpm or 0.0) - 72.0) <= 2.5
+
+    # 2. Lower effective rate (~125 Hz real timebase with nominal=250 Hz config) -> REJ_TIMEBASE_RATE_MISMATCH
+    decim_obs = [
+        _make_obs(i, sig[i * 1250 : (i + 1) * 1250 : 2].tolist(), float(i * 5), float((i + 1) * 5))
+        for i in range(14)
+    ]
+    res_low = analyze_ecg_observations(decim_obs, notch_hz=50.0)
+    d_low = res_low.to_dict()
+    assert d_low["nominal_sample_rate_hz"] == 250.0
+    assert d_low["effective_sample_rate_hz"] == pytest.approx(125.0, abs=0.2)
+    assert d_low["nominal_duration_seconds"] == pytest.approx(35.0, abs=0.01)
+    assert d_low["active_duration_seconds"] == pytest.approx(70.0, abs=0.01)
+    assert d_low["timebase"]["status"] == "DEGRADED_RATE"
+    assert d_low["timebase"]["valid_for_physiology"] is False
+    assert "REJ_TIMEBASE_RATE_MISMATCH" in d_low["sqi"]["rejection_reasons"]
+    assert res_low.heart_rate.bpm is None
+    assert res_low.hrv.rmssd_ms is None
+
+    # 3. Irregular timestamps (same ~250 Hz session average, alternating 125 Hz and 375 Hz batches)
+    irreg_obs = []
+    t_cur = 0.0
+    for i in range(14):
+        dt = 10.0 if (i % 2 == 0) else (1250.0 / 375.0)
+        irreg_obs.append(_make_obs(i, sig[i * 1250 : (i + 1) * 1250].tolist(), t_cur, t_cur + dt))
+        t_cur += dt
+    res_irreg = analyze_ecg_observations(irreg_obs, notch_hz=50.0)
+    assert res_irreg.timebase is not None
+    assert res_irreg.timebase.status == "IRREGULAR_TIMESTAMPS"
+    assert res_irreg.timebase.valid_for_physiology is False
+    assert "REJ_TIMEBASE_IRREGULAR" in res_irreg.sqi_assessment.rejection_reasons
+    assert res_irreg.heart_rate.bpm is None
+    assert res_irreg.hrv.rmssd_ms is None
+
+    # 4. Missing acquisition intervals (packet sequence gaps)
+    gap_obs = [
+        _make_obs(i, sig[i * 1250 : (i + 1) * 1250].tolist(), float(i * 5), float((i + 1) * 5), seq_gaps=(4 if i == 5 else 0))
+        for i in range(14)
+    ]
+    res_gap = analyze_ecg_observations(gap_obs, notch_hz=50.0)
+    assert res_gap.timebase is not None
+    assert res_gap.timebase.status == "MISSING_INTERVALS"
+    assert res_gap.timebase.valid_for_physiology is False
+    assert "REJ_TIMEBASE_MISSING_INTERVALS" in res_gap.sqi_assessment.rejection_reasons
+    assert res_gap.heart_rate.bpm is None
+    assert res_gap.hrv.rmssd_ms is None
+
+    # 5. Paused recording (two 35s 250 Hz blocks separated by 30s pause -> 70s active vs 100s wall)
+    paused_obs = []
+    for i in range(14):
+        offset = 30.0 if i >= 7 else 0.0
+        paused_obs.append(
+            _make_obs(i, sig[i * 1250 : (i + 1) * 1250].tolist(), float(i * 5) + offset, float((i + 1) * 5) + offset)
+        )
+    res_paused = analyze_ecg_observations(paused_obs, notch_hz=50.0)
+    d_paused = res_paused.to_dict()
+    assert d_paused["active_duration_seconds"] == pytest.approx(70.0, abs=0.01)
+    assert d_paused["wall_duration_seconds"] == pytest.approx(100.0, abs=0.01)
+    assert d_paused["effective_sample_rate_hz"] == pytest.approx(250.0, abs=0.1)
+    assert d_paused["wall_effective_sample_rate_hz"] == pytest.approx(175.0, abs=0.2)
+    assert d_paused["timebase"]["status"] == "PAUSED_GAPS"
+    assert d_paused["timebase"]["pause_gap_seconds"] == pytest.approx(30.0, abs=0.01)
+    assert res_paused.timebase is not None and res_paused.timebase.valid_for_physiology is False
+    assert res_paused.heart_rate.bpm is None
+    assert res_paused.hrv.rmssd_ms is None

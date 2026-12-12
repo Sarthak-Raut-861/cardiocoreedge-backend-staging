@@ -26,7 +26,13 @@ import numpy as np
 from scipy import signal
 
 from .ecg_filtering import EcgFilterConfig, FILTER_VERSION, StatefulEcgFilter
-from .ecg_sqi import EcgSqiAssessment, SQI_ALGORITHM_VERSION, assess_ecg_signal_quality
+from .ecg_sqi import (
+    EcgSqiAssessment,
+    EcgTimebaseAssessment,
+    SQI_ALGORITHM_VERSION,
+    assess_ecg_signal_quality,
+    assess_ecg_timebase,
+)
 from .models import SignalQuality, TelemetryObservation
 
 
@@ -124,6 +130,7 @@ class EcgAnalysisResult:
     heart_rate: HeartRateResult
     hrv: HrvResult
     experimental_short_hrv: Optional[HrvResult] = None
+    timebase: Optional[EcgTimebaseAssessment] = None
     algorithm_version: str = QRS_ALGORITHM_VERSION
     filter_version: str = FILTER_VERSION
     sqi_version: str = SQI_ALGORITHM_VERSION
@@ -136,13 +143,41 @@ class EcgAnalysisResult:
             step = max(1, math.ceil(len(raw_out) / max_waveform_points))
             raw_out = raw_out[::step]
             vis_out = vis_out[::step]
+        nom_dur = (
+            self.timebase.nominal_duration_seconds
+            if self.timebase is not None
+            else (round(self.sample_count / self.sample_rate_hz, 3) if self.sample_rate_hz > 0 else 0.0)
+        )
         return {
             "algorithm_version": self.algorithm_version,
             "filter_version": self.filter_version,
             "sqi_version": self.sqi_version,
             "sample_rate_hz": self.sample_rate_hz,
+            "nominal_sample_rate_hz": (
+                self.timebase.nominal_sample_rate_hz if self.timebase is not None else self.sample_rate_hz
+            ),
+            "effective_sample_rate_hz": (
+                self.timebase.effective_sample_rate_hz if self.timebase is not None else self.sample_rate_hz
+            ),
+            "wall_effective_sample_rate_hz": (
+                self.timebase.wall_effective_sample_rate_hz if self.timebase is not None else self.sample_rate_hz
+            ),
+            "device_effective_sample_rate_hz": (
+                self.timebase.device_effective_sample_rate_hz if self.timebase is not None else None
+            ),
             "sample_count": self.sample_count,
             "duration_seconds": round(self.duration_seconds, 3),
+            "nominal_duration_seconds": nom_dur,
+            "active_duration_seconds": (
+                self.timebase.active_duration_seconds if self.timebase is not None else round(self.duration_seconds, 3)
+            ),
+            "wall_duration_seconds": (
+                self.timebase.wall_duration_seconds if self.timebase is not None else round(self.duration_seconds, 3)
+            ),
+            "device_timestamp_span_seconds": (
+                self.timebase.device_timestamp_span_seconds if self.timebase is not None else None
+            ),
+            "timebase": self.timebase.to_dict() if self.timebase is not None else None,
             "notch_hz": self.notch_hz,
             "downsample_step": step if include_waveforms else None,
             "raw_samples": raw_out if include_waveforms else [],
@@ -920,9 +955,10 @@ def analyze_ecg_observations(
         motion_index=mean_motion,
         motion_activity=dom_activity,
         rr_intervals_ms=raw_rr,
+        timebase=(tb := assess_ecg_timebase(ordered, nominal_sample_rate_hz=fs, max_contiguous_gap_s=cfg.max_contiguous_gap_s)),
     )
 
-    if sqi.is_lead_off or any_sat or sqi.flatline_detected or sqi.saturated_fraction >= 0.02:
+    if sqi.is_lead_off or any_sat or sqi.flatline_detected or sqi.saturated_fraction >= 0.02 or (not tb.valid_for_physiology):
         peaks = []
         raw_rr = []
         nn_list = []
@@ -939,7 +975,7 @@ def analyze_ecg_observations(
     return EcgAnalysisResult(
         sample_rate_hz=fs,
         sample_count=total_samples,
-        duration_seconds=(total_samples / fs) if fs > 0 else 0.0,
+        duration_seconds=(tb.active_duration_seconds if tb.active_duration_seconds > 0 else ((total_samples / fs) if fs > 0 else 0.0)),
         notch_hz=notch_hz,
         raw_samples=all_raw,
         vis_filtered=all_vis,
@@ -951,4 +987,5 @@ def analyze_ecg_observations(
         heart_rate=hr,
         hrv=hrv,
         experimental_short_hrv=exp_short,
+        timebase=tb,
     )
